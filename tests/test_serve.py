@@ -1103,3 +1103,22 @@ def test_history_offers_ci_fix_for_a_pr_whose_checks_failed(server, no_github):
 def test_page_has_history_pages(server):
     page = call(server[1] + "/")[1]
     assert 'id="hist-pager"' in page and "const PAGE_SIZE = 15" in page and "function renderPager" in page
+
+
+def test_project_rules_shown_and_toggled(server):
+    app, base = server
+
+    def rules_of():
+        return {r["file"]: r for r in call(base + "/api/rigs")[1]}["review.rig.yaml"]["project_rules"]
+
+    assert rules_of() == {"enabled": False, "files": [], "claude": {"skills": 0, "commands": 0, "agents": 0}}
+    (app.root / "proj" / "CLAUDE.md").write_bytes(b"rule\n")  # no newline translation on Windows
+    path = app.root / "review.rig.yaml"
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))  # saved with CRLF, on any OS
+    assert rules_of()["files"] == [{"workspace": "", "file": "CLAUDE.md", "chars": 5}]
+    assert call(base + "/api/project-rules", {"file": "review.rig.yaml", "enabled": True})[0] == 200
+    assert rules_of()["enabled"] and b"\nproject_rules: true\r\n" in path.read_bytes() and b"\r\r" not in path.read_bytes()
+    assert call(base + "/api/project-rules", {"file": "review.rig.yaml", "enabled": False})[0] == 200
+    assert not rules_of()["enabled"] and path.read_bytes().count(b"project_rules:") == 1
+    assert call(base + "/api/project-rules", {"file": "../x.yaml", "enabled": True})[0] == 400
+    assert 'id="rules-on"' in call(base + "/")[1]

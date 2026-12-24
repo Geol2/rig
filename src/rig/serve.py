@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import yaml
 from pydantic import ValidationError
 
-from rig import publish, report
+from rig import publish, report, rules
 from rig.cost import Meter, price_warnings, usd
 from rig.graph import layers
 from rig.runner import (CI_FAILED, PROGRESS_LOG, Resume, ShiftEvent, ci_failed_pr, live, load_resume,
@@ -207,6 +207,7 @@ class App:
                 "stages": stages,
                 "workspaces": folders,
                 "max_cost_usd": rig.max_cost_usd,
+                "project_rules": {"enabled": rig.project_rules, "files": rules.found(dirs), "claude": rules.claude_dir(dirs)},
                 "publish": {"pr": rig.publish.pr, "auto_merge": rig.publish.auto_merge,
                             "can_merge": bool(rig.publish.approver or _approver(rig))},
                 "workspace_ok": all(f["ok"] for f in folders),
@@ -575,6 +576,27 @@ class App:
             raise
         return path.name
 
+    def set_project_rules(self, name: str, enabled: bool) -> None:
+        """Turn `project_rules` on or off in the rig file, keeping the rest of the file as written."""
+        path = self._rig_path(name)
+        text = read_rig_text(path)
+        check_yaml_syntax(text)
+        eol = "\r\n" if crlf(text.encode("utf-8")) else "\n"
+        line = f"project_rules: {'true' if enabled else 'false'}"
+        current = re.compile(r"^project_rules:[^\n]*?(?=\r?$)", re.M)
+        if current.search(text):
+            new = current.sub(line, text, count=1)
+        else:
+            # After `name:` (or at the top), so it reads with the rig's other top-level settings.
+            m = re.search(r"^name:[^\n]*\n", text, re.M)
+            at = m.end() if m else 0
+            new = text[:at] + line + eol + text[at:]
+        from rig.spec import Rig
+
+        Rig.model_validate(parse_yaml(new))  # never write a file rig can't load
+        # `path` is one of rig_files(), the folder's own listing (see _rig_path), not built from the request.
+        path.write_bytes(new.encode("utf-8"))  # NOSONAR
+
     def set_publish(self, name: str, mode: str) -> None:
         """What happens to a code-changing rig's result (PUBLISH_MODES): left on a branch, a PR,
         or a PR merged once the approver approves and CI passes. Other `publish` keys are kept."""
@@ -779,6 +801,9 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 if self.path == "/api/rig":
                     return self._json(200, {"file": app.create_rig(body.get("title") or "", body.get("kind") or "",
                                                                    body.get("workspaces") or [])})
+                if self.path == "/api/project-rules":
+                    app.set_project_rules(body["file"], bool(body.get("enabled")))
+                    return self._json(200, {"ok": True})
                 if self.path == "/api/publish":
                     app.set_publish(body["file"], body.get("mode") or "")
                     return self._json(200, {"ok": True})
@@ -941,7 +966,10 @@ button.primary,button.secondary{font:inherit;font-size:14px;border-radius:6px;pa
 button.primary{background:var(--accent);color:var(--accent-fg);font-weight:600}
 button.secondary{background:transparent;color:var(--accent)}
 button:disabled{opacity:.5;cursor:not-allowed}
-#others[hidden]{display:none}#todo-box[hidden],#hist-box[hidden],#todo-more[hidden],.view-tab[hidden]{display:none}
+#others[hidden]{display:none}#rules-toggle[hidden]{display:none}
+.rules-box{display:grid;gap:4px;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.rules-box .field{margin:0}.rules-files{margin:0;padding:0;list-style:none;display:grid;gap:2px}
+.rules-files li::before{content:"✓ ";color:var(--ok)}.rules-files li.none::before{content:""}#todo-box[hidden],#hist-box[hidden],#todo-more[hidden],.view-tab[hidden]{display:none}
 .view-tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:-4px 0 14px}
 .view-tab{font:inherit;font-size:16px;font-weight:600;color:var(--muted);background:none;border:0;border-bottom:3px solid transparent;padding:6px 14px 8px;margin-bottom:-1px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
 .view-tab:hover{color:var(--fg)}
@@ -1046,6 +1074,12 @@ button.resume{padding:2px 10px;font-size:13px;white-space:nowrap}
           </select>
           <span class="small muted" id="publish-status"></span>
         </label>
+        <div class="rules-box" id="rules-box">
+          <p class="field">작업 규칙 (.claude)</p>
+          <ul class="rules-files small" id="rules-files"></ul>
+          <label class="small" id="rules-toggle"><input type="checkbox" id="rules-on"> 이 규칙(CLAUDE.md 등)을 모든 hand에게 전달</label>
+          <span class="small muted" id="rules-status"></span>
+        </div>
         <p class="field" id="ws-label">작업할 프로젝트 폴더 (workspace)</p>
         <div class="ws-rows" id="ws-rows" role="group" aria-labelledby="ws-label"></div>
         <div class="row">
@@ -1168,6 +1202,7 @@ async function loadRigs() {
       const title = el('b', {}, r.name);
       title.append(el('span', {class: 'tag ' + (r.writes ? 'write' : 'read')}, r.writes ? '코드 수정' : '읽기 전용'));
       if (r.publish && r.publish.pr) title.append(el('span', {class: 'tag write'}, r.publish.auto_merge ? 'PR + 자동 병합' : 'PR'));
+      if (r.project_rules && r.project_rules.enabled) title.append(el('span', {class: 'tag read'}, '작업 규칙'));
       b.append(title, el('span', {class: 'small muted'}, r.file + (r.description ? ' · ' + r.description : '')),
         el('span', {class: 'stages'}, r.stages.map(s => s.join(' | ')).join('  →  ')),
         ...r.workspaces.map(w => el('span', {class: 'small ' + (w.ok ? 'status-ok' : 'status-bad')},
@@ -1341,6 +1376,7 @@ function renderSelected() {
   if (!r || r.error) return;
   $('max-cost').value = r.max_cost_usd ?? '';
   // Code-changing rigs: what happens to the result (publish.pr / auto_merge).
+  renderRules(r);
   $('publish-box').hidden = !r.writes;
   if (r.writes) {
     const pub = r.publish || {};
@@ -1400,6 +1436,26 @@ async function pickShow(path) {
 }
 $('pick-ok').addEventListener('click', () => { if (pickTarget && pickAt) pickTarget.value = pickAt; $('picker').close(); });
 $('pick-cancel').addEventListener('click', () => $('picker').close());
+// 작업 규칙: the project's CLAUDE.md / AGENTS.md (and what its .claude holds), and whether hands get them.
+function renderRules(r) {
+  const pr = r.project_rules || {files: [], claude: {}, enabled: false};
+  const list = $('rules-files'); list.textContent = '';
+  for (const f of pr.files) {
+    const where = (f.workspace ? f.workspace + '/' : '') + f.file;
+    list.append(el('li', {}, el('code', {}, where), ` · ${f.chars.toLocaleString()}자`));
+  }
+  const c = pr.claude || {};
+  const extra = [c.skills && `스킬 ${c.skills}`, c.commands && `명령 ${c.commands}`, c.agents && `에이전트 ${c.agents}`].filter(Boolean);
+  if (extra.length) list.append(el('li', {class: 'none muted'}, `.claude: ${extra.join(' · ')} (화면 표시만, hand는 쓰지 않음)`));
+  if (!pr.files.length) list.append(el('li', {class: 'none muted'}, '이 프로젝트에는 CLAUDE.md · .claude/CLAUDE.md · AGENTS.md가 없습니다.'));
+  $('rules-toggle').hidden = !pr.files.length && !pr.enabled;
+  $('rules-on').checked = !!pr.enabled;
+  $('rules-status').textContent = pr.enabled ? '켜짐: 실행할 때 위 파일 내용이 모든 hand의 지시문 뒤에 붙습니다.' : '';
+}
+$('rules-on').addEventListener('change', async () => {
+  try { await api('/api/project-rules', {file: selected, enabled: $('rules-on').checked}); await loadRigs(); }
+  catch (e) { $('rules-status').textContent = e.message; await loadRigs(); }
+});
 $('publish-mode').addEventListener('change', async () => {
   try { await api('/api/publish', {file: selected, mode: $('publish-mode').value}); $('publish-status').textContent = '✓ 저장했습니다.'; await loadRigs(); }
   catch (e) { $('publish-status').textContent = e.message; await loadRigs(); }

@@ -265,6 +265,8 @@ class Rig(BaseModel):
     search: SearchPolicy = Field(default_factory=SearchPolicy)
     # Stop the shift once its estimated cost reaches this many USD (see cost.Meter).
     max_cost_usd: float | None = Field(default=None, gt=0)
+    # Add the projects' CLAUDE.md / .claude/CLAUDE.md / AGENTS.md to every hand's role (rig.rules).
+    project_rules: bool = False
     publish: Publish = Field(default_factory=Publish)
 
     def workspace_dirs(self, base: Path) -> dict[str, Path]:
@@ -395,14 +397,16 @@ class Rig(BaseModel):
             raise InputError(f"missing required inputs: {', '.join(missing)} (pass -i name=value)")
         return values
 
-    def resolve(self, name: str, inputs: dict[str, str] | None = None) -> ResolvedHand:
+    def resolve(self, name: str, inputs: dict[str, str] | None = None, rules: str = "") -> ResolvedHand:
+        """The hand with defaults filled in; `rules` (the project's own, see rig.rules) goes after its role."""
         h = self.foreman if name == "foreman" and self.foreman else self.hands[name]
         d = self.defaults
         values = inputs or {}
+        # An optional input left unset reads as empty.
+        role = INPUT_REF.sub(lambda m: values.get(m.group(1), ""), h.role)
         return ResolvedHand(
             name=name,
-            # An optional input left unset reads as empty.
-            role=INPUT_REF.sub(lambda m: values.get(m.group(1), ""), h.role),
+            role=f"{role.rstrip()}\n\n{rules}" if rules else role,
             model=h.model or d.model,
             effort=h.effort or d.effort,
             max_tokens=h.max_tokens or d.max_tokens,
