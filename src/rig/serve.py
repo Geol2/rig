@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import itertools
 import json
 import os
 import re
@@ -26,14 +27,14 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import yaml
 from pydantic import ValidationError
 
-from rig import publish, remote, report, rules
+from rig import nextup, publish, remote, report, rules, todo
 from rig.cost import Meter, price_warnings, usd
 from rig.graph import layers
 from rig.runner import (CI_FAILED, PROGRESS_LOG, Resume, ShiftEvent, ci_failed_pr, live, load_resume,
                         recorded_start)
 from rig.spec import InputError, RigFileError, check_yaml_syntax, load, parse_yaml, read_rig_text
 from rig.tools import crlf
-from rig.worktree import GitError, identity_problems
+from rig.worktree import GitError, git, identity_problems
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
 # The error shown for a shift whose process died before writing shift.json.
@@ -99,6 +100,17 @@ class PrStates:
 WORKERS = ("api", "claude-code")
 
 
+CHOSEN = "chosen.txt"  # in a shift folder: why an agent chose to run it
+
+
+@dataclass
+class Choosing:
+    """An agent is picking the next run of a rig file, or why it ended without one."""
+    meter: Meter
+    active: bool = True
+    note: str = ""
+
+
 @dataclass
 class Run:
     file: str
@@ -114,6 +126,15 @@ class Run:
     # hands or --dry): two runs that both change files in the same folder aren't started together.
     dirs: frozenset[str] = frozenset()
     isolated: bool = True
+    # 이어서 진행: how many more runs an agent may choose and start after this one, and what the
+    # chain has already done (titles, shifts continued), so it doesn't pick the same thing again.
+    auto: int = 0
+    done: tuple[str, ...] = ()
+    misses: int = 0  # runs of the chain in a row that didn't end ok
+    seq: int = field(default_factory=itertools.count(1).__next__)  # tells the page a new run took over
+    chosen: str | None = None  # why an agent chose this run; None when a person asked for it
+    inputs: dict[str, str] = field(default_factory=dict)
+    use_worktree: bool = False
     # The thread running the shift: App.shutdown waits for it so the shift can save its work.
     thread: threading.Thread | None = field(default=None, repr=False, compare=False)
 
@@ -125,6 +146,8 @@ class Run:
         with self.lock:
             if ev.kind == "started":
                 self.shift_id = ev.shift_id
+                if self.chosen and ev.dir:
+                    (ev.dir / CHOSEN).write_text(self.chosen, encoding="utf-8", errors="replace")
 
 
 class App:
@@ -134,6 +157,7 @@ class App:
         # (what a request without a file means).
         self.runs: dict[str, Run] = {}
         self._last: Run | None = None
+        self.choosing: dict[str, Choosing] = {}  # by rig file: the last pick of a next run
         # Held from the "already running" check until the new run is started, so two POSTs can't both start one.
         self._lock = threading.Lock()
         self.pr_states = PrStates(self.root)
@@ -284,10 +308,12 @@ class App:
     # --- runs ------------------------------------------------------------------------------------
 
     def start(self, name: str, task: str, inputs: dict[str, str], dry: bool, use_worktree: bool,
-              max_cost: float | None = None, resume: str | None = None, worker: str = "api") -> Run:
+              max_cost: float | None = None, resume: str | None = None, worker: str = "api", auto: int = 0,
+              after: Run | None = None, chosen: str | None = None) -> Run:
         """Start a run in the background; with `resume` (`last` or a shift id), continue that
         stopped shift like `rig run --resume`: its task and inputs, always in a worktree.
-        `worker` is one of WORKERS."""
+        `worker` is one of WORKERS. `auto`: how many more runs an agent may choose and start once this
+        one ends (_choose_next); it passes the run it follows as `after` and its reason as `chosen`."""
         from rig.claude_code import INSTALL_HELP, find_claude
 
         if worker not in WORKERS:
@@ -308,6 +334,10 @@ class App:
                 raise ValueError("project folder not found; fix it first" + ("" if missing == ["."] else f": {', '.join(missing)}"))
             if max_cost is not None and max_cost <= 0:
                 raise ValueError("the cost limit must be more than 0")
+            if not 0 <= auto <= nextup.MAX_AUTO:
+                raise ValueError(f"auto must be between 0 and {nextup.MAX_AUTO}")
+            if after is None and name in self.choosing and self.choosing[name].active:
+                raise ValueError("an agent is choosing the next task; stop it first")
             if not dry:
                 problems = publish.check_rig(rig, path.parent)  # before any hand spends money
                 if problems:
@@ -332,7 +362,13 @@ class App:
                 if other.dirs & dirs and not other.isolated and not isolated:
                     raise ValueError(f"{other.file} is running in the same project folder and both change files there "
                                      "directly; wait for it, or turn on worktree")
-            run = Run(file=name, task=task, dry=dry, worker=worker, meter=Meter(max_cost), dirs=dirs, isolated=isolated)
+            first = next((line.strip() for line in task.splitlines() if line.strip()), "")
+            run = Run(file=name, task=task, dry=dry, worker=worker, meter=Meter(max_cost), dirs=dirs, isolated=isolated,
+                      auto=auto, chosen=chosen, inputs=dict(inputs), use_worktree=use_worktree,
+                      done=(*(after.done if after else ()), res.shift_id if res else first),
+                      misses=after.misses if after else 0)
+            if after is None:
+                self.choosing.pop(name, None)
             self.run = run
             # A daemon thread, so a second Ctrl+C in `rig serve` still quits at once (see shutdown).
             run.thread = threading.Thread(target=self._work, args=(run, path, inputs, use_worktree, res), daemon=True)
@@ -341,13 +377,12 @@ class App:
 
     def _work(self, run: Run, path: Path, inputs: dict[str, str], use_worktree: bool,
               resume: Resume | None = None) -> None:
-        from rig.claude_code import ClaudeCodeWorker
-        from rig.hand import ClaudeWorker, EchoWorker
         from rig.runner import run_shift
 
+        status = "failed"
         try:
             rig = load(path)
-            worker = EchoWorker() if run.dry else ClaudeCodeWorker() if run.worker == "claude-code" else ClaudeWorker()
+            worker = self._worker(run)
             shift = asyncio.run(run_shift(
                 rig, run.task, worker, root=path.parent, on_event=run.log, use_worktree=use_worktree,
                 inputs={k: v for k, v in inputs.items() if v != ""}, meter=run.meter, on_status=run.status_event,
@@ -357,26 +392,128 @@ class App:
             for wt, _ in shift.committed():
                 where = f" in {wt.repo}" if len(shift.worktrees) > 1 else ""
                 run.log(f"changes are on branch {wt.branch}{where}")
-            if shift.error:
-                run.status = "failed"  # the "✗ shift failed" line is already in the log
-            else:
-                run.status = "done" if shift.ok else "stopped" if run.meter.stop_reason else "incomplete"
+            if not shift.error:  # else the "✗ shift failed" line is already in the log
+                status = "done" if shift.ok else "stopped" if run.meter.stop_reason else "incomplete"
         except Exception as e:  # shown in the page; the server keeps running
             run.log(f"✗ {type(e).__name__}: {e}")
-            run.status = "failed"
+        run.misses = 0 if status == "done" else run.misses + 1
+        # A stop (by the person or the cost limit) ends the chain too, and so do two misses in a row.
+        choosing = Choosing(Meter(run.meter.limit)) if run.auto > 0 and not run.meter.stop_reason else None
+        if choosing and run.misses >= 2:
+            choosing.active, choosing.note = False, "두 번 연속 끝까지 하지 못해서 이어서 진행을 멈췄습니다"
+        if choosing:
+            self.choosing[run.file] = choosing  # before the status: the page keeps asking while it's active
+        run.status = status
         self.remote.refresh(now=True)
+        if choosing and choosing.active:
+            self._choose_next(run, path, choosing)
+
+    @staticmethod
+    def _worker(run: Run) -> Any:
+        from rig.claude_code import ClaudeCodeWorker
+        from rig.hand import ClaudeWorker, EchoWorker
+
+        return EchoWorker() if run.dry else ClaudeCodeWorker() if run.worker == "claude-code" else ClaudeWorker()
+
+    def next_run(self, name: str, dry: bool, use_worktree: bool, max_cost: float | None, worker: str, auto: int) -> None:
+        """Have an agent pick the next task of a rig file now, and start it with `auto` more to follow."""
+        from rig.claude_code import INSTALL_HELP, find_claude
+
+        if worker not in WORKERS:
+            raise ValueError(f"unknown worker {worker!r}; use one of: {', '.join(WORKERS)}")
+        if worker == "claude-code" and not dry and not find_claude():
+            raise ValueError(INSTALL_HELP)
+        if max_cost is not None and max_cost <= 0:
+            raise ValueError("the cost limit must be more than 0")
+        if not 0 <= auto <= nextup.MAX_AUTO:
+            raise ValueError(f"auto must be between 0 and {nextup.MAX_AUTO}")
+        path = self._rig_path(name)
+        load(path)
+        with self._lock:
+            last = self.runs.get(name)
+            if last and last.status == "running" or name in self.choosing and self.choosing[name].active:
+                raise ValueError("this setting is already running; stop it or wait for it to finish")
+            # Not a run itself: what the first pick follows.
+            ask = Run(file=name, task="", dry=dry, status="done", worker=worker, meter=Meter(max_cost), auto=auto + 1,
+                      inputs=dict(last.inputs) if last else {}, use_worktree=use_worktree)
+            choosing = self.choosing[name] = Choosing(Meter(max_cost))
+        threading.Thread(target=self._choose_next, args=(ask, path, choosing), daemon=True).start()
+
+    def candidates(self, run: Run, path: Path, rig: Any) -> tuple[list[nextup.Candidate], str]:
+        """What could be run next for a rig, and the last shift's answer: that shift itself when its
+        PR's CI failed or it stopped half-way, then the open backlog, without what the chain did."""
+        out = []
+        answer = ""
+        row = next((r for r in self.shifts() if r["rig"] == rig.name and not r["running"]), None)
+        if row:
+            d = self.shifts_dir / row["id"]
+            answer = report.answer_of(d, report.read_summary(d)[0])
+            if row["resumable"] and row["resume_file"] == run.file and row["reason"] != "user" and row["id"] not in run.done:
+                what = row["title"] or row["task"]
+                out.append(nextup.Candidate(
+                    f"CI 고치기 ({row['ci_failed']['checks']}): {what}" if row["ci_failed"] else f"멈춘 작업 이어 하기: {what}",
+                    resume=row["id"]))
+        dirs = rig.workspace_dirs(path.parent)
+        hit = todo.find(dirs)
+        if hit and not run.dry:
+            try:  # a merged PR ticked its item on the remote; see that before listing
+                git("fetch", "-q", cwd=hit[1].parent)
+            except (GitError, OSError):
+                pass
+        for item in todo.read(dirs).get("backlog", []):
+            task = nextup.todo_task(item["title"])
+            if task.splitlines()[0] not in run.done:
+                out.append(nextup.Candidate(f"할 일: {item['title']}", task, detail=item["detail"]))
+        return out[:12], answer
+
+    def _choose_next(self, run: Run, path: Path, choosing: Choosing) -> None:
+        """Pick what follows `run` and start it; how it ended without one goes in `choosing.note`."""
+        try:
+            rig = load(path)
+            candidates, answer = self.candidates(run, path, rig)
+            worker = self._worker(run)
+            worker.meter = choosing.meter
+            pick, reason = asyncio.run(nextup.choose(rig, worker, candidates, answer, run.dry))
+            if choosing.meter.stop_reason:
+                raise nextup.NoChoice("중지했습니다")
+            nxt = self.start(run.file, pick.task if not pick.resume else "", {} if pick.resume else run.inputs, run.dry,
+                             run.use_worktree, run.meter.limit, pick.resume, run.worker, run.auto - 1, run, reason or pick.title)
+            nxt.log(f"다음 작업으로 고름: {pick.title}")
+        except nextup.NoChoice as e:
+            choosing.note = "중지했습니다" if choosing.meter.stop_reason else str(e)
+        except Exception as e:  # shown in the page; the server keeps running
+            choosing.note = f"이어서 진행하지 못했습니다: {e}"
+        finally:
+            choosing.active = False
+
+    def set_auto(self, name: str, auto: int) -> None:
+        """Change how many runs may still follow the one that's going (0: stop after it)."""
+        if not 0 <= auto <= nextup.MAX_AUTO:
+            raise ValueError(f"auto must be between 0 and {nextup.MAX_AUTO}")
+        run = self.runs.get(name)
+        if run and run.status == "running":
+            run.auto = auto
 
     def stop(self, file: str | None = None) -> None:
         run = self._run_of(file)
+        choosing = self.choosing.get(file or (run.file if run else ""))
+        if choosing and choosing.active:
+            choosing.meter.stop()
+            if not run or run.status != "running":
+                return
         if not run or run.status != "running":
             raise ValueError("nothing is running")
+        run.auto = 0
         _request_stop(run)
 
     def shutdown(self, timeout: float | None = None) -> bool:
         """Stop every running shift like the Stop button and wait for their threads, so each one
         commits its worktree and writes shift.json. False if `timeout` seconds pass first."""
+        for choosing in self.choosing.values():
+            choosing.meter.stop()
         runs = self.running()
         for run in runs:
+            run.auto = 0
             _request_stop(run)
         deadline = None if timeout is None else time.monotonic() + timeout
         for run in runs:
@@ -401,16 +538,31 @@ class App:
         """The run of `file` (default: the last one started), and which other rig files are running."""
         run = self._run_of(file)
         others = [r.file for r in self.running() if r is not run]
+        c = self.choosing.get(file or (run.file if run else ""))
+        nxt = {"choosing": c.active, "note": c.note} if c else None
         if not run:
-            return {"status": "idle", "file": file, "others": others}
+            return {"status": "idle", "file": file, "others": others, "next": nxt}
         m = run.meter
         with run.lock:
-            return {"status": run.status, "file": run.file, "others": others, "task": run.task, "dry": run.dry, "worker": run.worker,
+            return {"status": run.status, "file": run.file, "seq": run.seq, "others": others, "next": nxt, "auto": run.auto, "chosen": run.chosen, "task": run.task, "dry": run.dry, "worker": run.worker,
                     "shift_id": run.shift_id, "lines": run.lines[since:], "total": len(run.lines),
                     "cost": {"spent": usd(m.spent), "limit": usd(m.limit) if m.limit is not None else None,
                              "unpriced": m.unpriced, "stopping": m.stop_reason}}
 
     # --- history ---------------------------------------------------------------------------------
+
+    @staticmethod
+    def _chosen(shift_dir: Path) -> str:
+        try:
+            return (shift_dir / CHOSEN).read_text(encoding="utf-8", errors="replace")[:1000]
+        except OSError:
+            return ""
+
+    def answer(self, shift_id: str) -> dict[str, Any]:
+        """The shift as a conversation turn: the whole request and what it answered."""
+        d = self._shift_dir(shift_id)
+        s, _ = report.read_summary(d)
+        return {"task": str(s.get("task") or "").strip(), "answer": report.answer_of(d, s)}
 
     def history(self) -> list[dict[str, Any]]:
         """This PC's shifts and, when it's set up, the other PCs' (summaries only), newest first."""
@@ -429,7 +581,7 @@ class App:
             "status": str(r.get("status") or ""), "reason": None, "log": False,
             "prs": self._prs({"prs": [{"url": m.group(0), "number": int(m.group(1))} for m in urls]}),
             "ci_failed": None, "workspaces": [], "resumable": False, "resume_file": None,
-            "resume_problem": None, "resume_task": "", "machine": str(r["machine"]),
+            "resume_problem": None, "resume_task": "", "chosen": "", "machine": str(r["machine"]),
         }
 
     def sync_state(self) -> dict[str, Any]:
@@ -473,7 +625,7 @@ class App:
             out.append({
                 "id": d.name, "rig": s.get("rig") or (info or {}).get("rig", ""), "ok": s.get("ok"),
                 "task": task[0] if task else "",
-                "title": report.title_of(d, s) or "",
+                "title": report.title_of(d, s) or "", "chosen": self._chosen(d),
                 "cost": usd(s["totals"].get("cost_usd")) if "totals" in s else "", "findings": findings,
                 "running": running, "status": status, "reason": report.status_reason(status, s, unreadable),
                 "log": (d / PROGRESS_LOG).exists(),
@@ -570,8 +722,6 @@ class App:
 
     def todo(self, name: str) -> dict[str, Any]:
         """The open backlog of the TODO.md in the rig's project folder(s), for the page's 할 일 list."""
-        from rig import todo
-
         path = self._rig_path(name)
         try:
             rig = load(path)
@@ -846,6 +996,9 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 if url.path == "/api/finding":
                     q = parse_qs(url.query)
                     return self._json(200, app.finding(q.get("shift", [""])[0], int(q.get("n", ["-1"])[0])))
+                m = re.fullmatch(r"/shifts/([^/]+)/answer", url.path)
+                if m:
+                    return self._json(200, app.answer(unquote(m.group(1))))
                 m = re.fullmatch(r"/shifts/([^/]+)/log", url.path)
                 if m:
                     since = int(parse_qs(url.query).get("since", ["0"])[0])
@@ -872,6 +1025,15 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 if self.path == "/api/rig":
                     return self._json(200, {"file": app.create_rig(body.get("title") or "", body.get("kind") or "",
                                                                    body.get("workspaces") or [])})
+                if self.path == "/api/next":
+                    limit = body.get("max_cost")
+                    app.next_run(body["file"], bool(body.get("dry")), bool(body.get("worktree")),
+                                 float(limit) if limit not in (None, "") else None, body.get("worker") or "api",
+                                 int(body.get("auto") or 0))
+                    return self._json(200, {"ok": True})
+                if self.path == "/api/auto":
+                    app.set_auto(body["file"], int(body.get("auto") or 0))
+                    return self._json(200, {"ok": True})
                 if self.path == "/api/rules":
                     return self._json(200, app.set_rules(body["file"], body.get("from") or "",
                                                          body.get("repo") or "", body.get("ref") or ""))
@@ -887,7 +1049,7 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                     run = app.start(body["file"], body.get("task", ""), body.get("inputs") or {},
                                     bool(body.get("dry")), bool(body.get("worktree")),
                                     float(limit) if limit not in (None, "") else None, body.get("resume") or None,
-                                    worker=body.get("worker") or "api")
+                                    worker=body.get("worker") or "api", auto=int(body.get("auto") or 0))
                     return self._json(200, {"ok": True, "file": run.file})
             except (ValueError, KeyError, InputError, ValidationError, yaml.YAMLError) as e:
                 return self._json(400, {"error": str(e)})
@@ -998,14 +1160,42 @@ PAGE = r"""<!doctype html>
 .skin{margin-left:auto;font-size:13px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
 .skin select{font:inherit;padding:3px 6px;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:var(--fg)}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 var(--font);padding:28px 16px 64px}
-main{max-width:1080px;margin:0 auto;display:grid;gap:28px}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 var(--font);padding:20px 16px}
+main{max-width:900px;margin:0 auto;display:grid;gap:14px}
 h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 10px}
 .muted{color:var(--muted)}.small{font-size:13px}
 a{color:var(--accent)}
 code{font-family:var(--mono);font-size:.9em;background:var(--code);padding:1px 4px;border-radius:3px}
-.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:24px;align-items:start}
-@media (max-width:820px){.grid{grid-template-columns:1fr}}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.chip{padding:4px 12px!important;border-radius:999px!important;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+dialog.sheet{border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--fg);padding:0;width:min(620px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto}
+dialog.sheet.wide{width:min(1080px,calc(100vw - 24px))}
+dialog.sheet::backdrop{background:rgba(0,0,0,.4)}
+.sheet-body{padding:18px 20px;display:grid;gap:12px;min-width:0}
+.sheet-head{justify-content:space-between}.sheet-head h2{margin:0}.sheet-x{justify-self:end;align-self:start;margin-bottom:-50px;z-index:1}
+.panel.chat{display:flex;flex-direction:column;height:calc(100dvh - 100px);min-height:460px;padding:0;gap:0}
+.messages{flex:1;min-height:0;overflow:auto;padding:18px 20px;display:flex;flex-direction:column;gap:14px}
+#chat-more{align-self:center;font-size:13px;padding:4px 14px}#chat-more[hidden]{display:none}
+.turns{display:flex;flex-direction:column;gap:12px}.turns[hidden],.turns:empty{display:none}
+.msg{max-width:min(720px,88%);padding:10px 14px;border-radius:14px;display:grid;gap:6px;overflow-wrap:anywhere;min-width:0}
+.msg.me{align-self:flex-end;background:var(--accent);color:var(--accent-fg);border-bottom-right-radius:4px;white-space:pre-wrap;text-shadow:none}
+.msg.me .by{font-size:12px;opacity:.85}
+.msg.them{align-self:flex-start;background:var(--bg);border:1px solid var(--line);border-bottom-left-radius:4px}
+.msg .meta{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.msg details>summary{cursor:pointer;color:var(--muted)}
+.clamp{max-height:240px;overflow:hidden;mask-image:linear-gradient(#000 75%,transparent)}
+.rich{display:grid;gap:6px;font-size:14px}.rich p,.rich ul,.rich pre{margin:0}.rich ul{padding-left:20px}
+.link-btn{all:unset;color:var(--accent);text-decoration:underline;cursor:pointer;font-size:13px;justify-self:start}
+.link-btn:focus-visible{outline:2px solid var(--accent)}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:4px;font-size:14px}.steps:empty,#live-now:empty{display:none}
+.steps b{font-weight:650;color:var(--accent)}.steps .bad{color:var(--bad)}#live-now{margin:0;font-family:var(--mono);font-size:12.5px}
+.picks{display:flex;flex-direction:column;gap:6px;align-items:flex-start}
+.picks button{text-align:left;font-size:13px}
+.composer{flex:none;max-height:60%;overflow:auto;border-top:1px solid var(--line);padding:12px 20px 14px;display:grid;gap:8px}
+.send{display:flex;gap:8px;align-items:flex-end}.send textarea{flex:1;min-height:52px;max-height:200px}
+.auto label{display:inline-flex;gap:5px;align-items:center}#auto-n{width:58px;padding:2px 6px}
+#run-opts>summary{cursor:pointer}#run-opts[open]{display:grid;gap:8px}#run-error:empty{display:none}
+@media (max-width:620px){body{padding:12px 8px}.msg{max-width:95%}.composer,.messages{padding-left:12px;padding-right:12px}}
 .panel{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:18px 20px;display:grid;gap:12px;min-width:0}
 .rigs{display:grid;gap:8px}
 .rig{border:1px solid var(--line);border-radius:8px;padding:12px 14px;cursor:pointer;display:grid;gap:4px;background:var(--surface);text-align:left;font:inherit;color:inherit}
@@ -1078,7 +1268,6 @@ button.danger{font:inherit;font-size:14px;border-radius:6px;padding:7px 16px;cur
 .pill.running{color:var(--warn)}
 a.pr.merged{color:var(--ok)}a.pr.closed{color:var(--muted)}a.pr.open{color:var(--warn)}.pill.done,.pill.ok{color:var(--ok)}.pill.incomplete,.pill.failed,.pill.stopped,.pill.error{color:var(--bad)}.pill.unreadable{color:var(--muted)}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-#viewer[hidden]{display:none}
 table{border-collapse:collapse;width:100%;font-size:14px}
 th{text-align:left;font-size:12px;color:var(--muted);font-weight:600;padding:6px 8px;border-bottom:1px solid var(--line)}
 td{padding:8px;border-bottom:1px solid var(--line);vertical-align:top}tr:last-child td{border-bottom:0}
@@ -1114,10 +1303,64 @@ button.resume{padding:2px 10px;font-size:13px;white-space:nowrap}
 <body>
 <main>
   <header class="row"><img src="/favicon.svg" alt="" width="28" height="28"><h1>rig</h1>
+    <button class="secondary chip" id="settings-open" type="button" aria-haspopup="dialog">⚙ 설정 <b id="rig-name"></b></button>
+    <button class="secondary chip" id="board-open" type="button" aria-haspopup="dialog">할 일 · 지난 실행</button>
     <label class="skin">스킨 <select id="skin"><option value="">기본</option><option value="terminal">터미널 (검정 + 초록)</option></select></label></header>
-  <div class="grid">
-    <section class="panel" aria-labelledby="rigs-h">
-      <h2 id="rigs-h">1. 설정 선택</h2>
+  <section class="panel chat" aria-labelledby="run-h">
+    <h2 id="run-h" class="sr-only">대화</h2>
+    <p class="small muted" id="others" hidden></p>
+    <div class="messages" id="messages" tabindex="0" aria-label="대화 내용">
+      <button class="secondary" id="chat-more" type="button" hidden>이전 대화 더 보기</button>
+      <div class="turns" id="chat-history"></div>
+      <div class="turns" id="progress" hidden>
+        <div class="msg me" id="live-ask"></div>
+        <div class="msg them">
+          <div class="row"><span class="pill" id="pill"></span><span class="small muted" id="run-title"></span><span class="cost" id="run-cost"></span></div>
+          <ol class="steps" id="live-steps" aria-live="polite"></ol>
+          <p class="small muted" id="live-now"></p>
+          <details><summary class="small">자세한 로그</summary><pre class="log" id="log"></pre></details>
+          <a id="report-link" target="_blank" hidden>결과 리포트 열기 →</a>
+        </div>
+      </div>
+      <div class="turns" id="next-box" aria-live="polite"></div>
+    </div>
+    <div class="composer">
+      <div class="notice" id="fix-box" tabindex="-1" hidden>
+        <p id="fix-msg"></p>
+        <div class="row" id="fix-actions"></div>
+      </div>
+      <div id="inputs"></div>
+      <div class="send">
+        <textarea id="task" rows="2" aria-label="요구사항" placeholder="무엇을 할까요? 예: 주문 목록에 기간 검색 조건을 추가해줘 (Enter로 보내기, Shift+Enter로 줄바꿈)"></textarea>
+        <button class="primary" id="go">보내기</button><button class="danger" id="stop" type="button" hidden>중지</button>
+      </div>
+      <span class="error" id="run-error" role="alert"></span>
+      <div class="row small auto">
+        <label><input type="checkbox" id="auto-on"> 끝나면 에이전트가 다음 작업을 골라 이어서 진행</label>
+        <label>최대 <input type="number" id="auto-n" min="1" max="10" value="3" aria-label="이어서 진행할 최대 횟수">번 더</label>
+        <span class="muted" id="auto-left"></span>
+      </div>
+      <details id="run-opts"><summary class="small">실행 옵션 <span class="muted" id="opts-sum"></span></summary>
+      <fieldset class="opts worker" id="worker-box">
+        <legend>실행 방식</legend>
+        <label><input type="radio" name="worker" value="api" checked> API 키 (쓴 만큼 API 크레딧 차감)</label>
+        <label><input type="radio" name="worker" value="claude-code" id="worker-cc"> Claude Code 구독 (설치된 claude 사용, API 크레딧 안 씀)</label>
+        <span class="small muted" id="worker-note"></span>
+      </fieldset>
+      <label class="field cost-field" for="max-cost">비용 상한 (USD, 실행 한 번마다. 넘으면 자동으로 멈춤)
+        <input type="number" id="max-cost" min="0.01" step="0.5" placeholder="없음">
+      </label>
+      <div class="opts">
+        <label><input type="checkbox" id="dry"> API 호출 없이 테스트 (dry)</label>
+        <label><input type="checkbox" id="worktree"> 수정 결과를 별도 브랜치에 (worktree)</label>
+      </div>
+      </details>
+    </div>
+  </section>
+</main>
+<dialog class="sheet" id="settings" aria-labelledby="rigs-h">
+    <div class="sheet-body">
+      <div class="row sheet-head"><h2 id="rigs-h">설정</h2><button class="secondary" type="button" data-close="settings">닫기</button></div>
       <div class="rigs" id="rigs"><p class="muted small">불러오는 중…</p></div>
       <button class="secondary" id="new-open" type="button">+ 설정 추가</button>
       <div class="notice" id="new-box" hidden>
@@ -1177,39 +1420,11 @@ button.resume{padding:2px 10px;font-size:13px;white-space:nowrap}
         <p class="small" id="ws-status"></p>
         <button class="danger" id="rig-delete" type="button">이 설정 지우기</button>
       </div>
-    </section>
-    <section class="panel" aria-labelledby="run-h">
-      <h2 id="run-h">2. 요구사항 입력 후 실행</h2>
-      <p class="small muted" id="others" hidden></p>
-      <div class="notice" id="fix-box" tabindex="-1" hidden>
-        <p id="fix-msg"></p>
-        <div class="row" id="fix-actions"></div>
-      </div>
-      <label class="field" for="task">요구사항
-        <textarea id="task" placeholder="예: 이 프로젝트를 리뷰해줘 / 주문 목록에 기간 검색 조건을 추가해줘"></textarea>
-      </label>
-      <div id="inputs"></div>
-      <fieldset class="opts worker" id="worker-box">
-        <legend>실행 방식</legend>
-        <label><input type="radio" name="worker" value="api" checked> API 키 (쓴 만큼 API 크레딧 차감)</label>
-        <label><input type="radio" name="worker" value="claude-code" id="worker-cc"> Claude Code 구독 (설치된 claude 사용, API 크레딧 안 씀)</label>
-        <span class="small muted" id="worker-note"></span>
-      </fieldset>
-      <label class="field cost-field" for="max-cost">비용 상한 (USD, 넘으면 자동으로 멈춤)
-        <input type="number" id="max-cost" min="0.01" step="0.5" placeholder="없음">
-      </label>
-      <div class="opts">
-        <label><input type="checkbox" id="dry"> API 호출 없이 테스트 (dry)</label>
-        <label><input type="checkbox" id="worktree"> 수정 결과를 별도 브랜치에 (worktree)</label>
-      </div>
-      <div class="row"><button class="primary" id="go">실행</button><button class="danger" id="stop" type="button" hidden>중지</button><span class="error" id="run-error"></span></div>
-      <div id="progress" hidden>
-        <div class="row"><span class="pill" id="pill"></span><span class="small muted" id="run-title"></span><span class="cost" id="run-cost"></span><a id="report-link" target="_blank" hidden>결과 리포트 열기 →</a></div>
-        <pre class="log" id="log" aria-live="polite"></pre>
-      </div>
-    </section>
-  </div>
-  <section class="panel" aria-label="할 일과 지난 실행">
+    </div>
+</dialog>
+<dialog class="sheet wide" id="board" aria-label="할 일과 지난 실행">
+  <div class="sheet-body">
+    <button class="secondary sheet-x" type="button" data-close="board">닫기</button>
     <div class="view-tabs" role="tablist" aria-label="보기">
       <button type="button" role="tab" class="view-tab" id="vt-todo" aria-controls="todo-box" aria-selected="false" hidden>할 일 <span class="count" id="todo-count"></span></button>
       <button type="button" role="tab" class="view-tab" id="vt-hist" aria-controls="hist-box" aria-selected="true">지난 실행 <span class="count" id="hist-count"></span></button>
@@ -1227,18 +1442,20 @@ button.resume{padding:2px 10px;font-size:13px;white-space:nowrap}
     </table></div>
     <p class="small muted" id="sync-note" style="margin:0" hidden></p>
     <nav class="pager" id="hist-pager" aria-label="지난 실행 페이지"></nav>
-    <div class="row"><p class="small muted" style="margin:0">터미널에서 <code>rig run</code>으로 시작한 실행도 새로고침 없이 여기 나타나고, 아래 로그 창에 자동으로 열립니다. 끝나면 탭 제목에 표시됩니다.</p>
+    <div class="row"><p class="small muted" style="margin:0">터미널에서 <code>rig run</code>으로 시작한 실행도 새로고침 없이 여기 나타납니다. 끝나면 탭 제목에 표시됩니다.</p>
       <button class="secondary" id="notify" type="button" hidden>끝나면 알림 받기</button></div>
     </div>
-  </section>
-  <section class="panel" id="viewer" aria-labelledby="viewer-h" hidden>
+  </div>
+</dialog>
+<dialog class="sheet wide" id="viewer" aria-labelledby="viewer-h">
+  <div class="sheet-body">
     <div class="row"><h2 id="viewer-h">실행 로그</h2><span class="pill" id="v-pill" role="status"></span><span class="small muted" id="v-reason"></span>
       <span id="v-pr"></span>
       <a id="v-report" target="_blank">결과 리포트 열기 →</a>
       <button class="secondary" id="v-close" type="button">닫기</button></div>
     <pre class="log" id="v-log" aria-live="polite"></pre>
-  </section>
-</main>
+  </div>
+</dialog>
 <dialog id="picker" aria-labelledby="pick-h">
   <div class="picker-body">
     <h2 id="pick-h">프로젝트 폴더 선택</h2>
@@ -1273,8 +1490,17 @@ function el(tag, attrs = {}, ...kids) {
   return e;
 }
 
+// 설정, 할 일·지난 실행 and the log open over the conversation.
+for (const [button, dialog] of [['settings-open', 'settings'], ['board-open', 'board']]) $(button).addEventListener('click', () => openSheet(dialog));
+for (const b of document.querySelectorAll('[data-close]')) b.addEventListener('click', () => $(b.dataset.close).close());
+for (const d of document.querySelectorAll('dialog.sheet')) d.addEventListener('click', e => { if (e.target === d) d.close(); });  // the backdrop
+function openSheet(id) { if (!$(id).open) $(id).showModal(); }
+function closeSheets() { for (const d of document.querySelectorAll('dialog.sheet[open]')) d.close(); }
+
 async function loadRigs() {
   rigs = await api('/api/rigs');
+  const current = rigs.find(r => r.file === selected) || rigs.find(r => !r.error) || rigs[0];
+  $('rig-name').textContent = current ? (current.name || current.file) : '없음';
   const box = $('rigs'); box.textContent = '';
   if (!rigs.length) { box.append(el('p', {class: 'muted small'}, '이 폴더에 rig 설정 파일(*.yaml)이 없습니다. 아래 + 설정 추가로 만드세요.')); renderShifts(); return; }
   if (fix && fix.pick) {
@@ -1311,7 +1537,7 @@ function select(file) {
   return loadRigs();
 }
 // 할 일: the open backlog of the selected rig's TODO.md, with a button that puts an item in the request.
-let todoAll = false, todoFound = false;
+let todoAll = false, todoFound = false, todoNow = null;
 // The board's two tabs: 할 일 (when the rig's project has a TODO.md) and 지난 실행. Remembered per browser.
 let view = 'todo';
 try { view = localStorage.getItem('rig.view') || 'todo'; } catch (e) {}
@@ -1332,6 +1558,7 @@ async function loadTodo() {
   const t = await api('/api/todo?file=' + encodeURIComponent(file)).catch(() => ({found: false}));
   if (file !== selected) return;
   todoFound = !!t.found;
+  todoNow = todoFound ? t : null; renderNext();
   $('vt-todo').hidden = !todoFound;
   $('todo-count').textContent = todoFound ? String(t.backlog.length) : '';
   showView(view);
@@ -1359,13 +1586,13 @@ const inlineCode = text => text.replace(/\*\*/g, '').split('`').map((part, i) =>
 function useTodo(title) {
   if (resume) endResume();
   $('task').value = `TODO 항목 처리: ${title}\n\nTODO.md의 Backlog에서 "${title}" 항목 하나만 처리해줘. 끝나면 체크하고 Done으로 옮겨줘.`;
-  $('task').scrollIntoView({block: 'center', behavior: 'smooth'});
+  closeSheets();
   $('task').focus();
 }
-// Section 2 shows the selected rig's run: start over with its log.
+// The conversation is the selected rig's: start over with its runs.
 function showRunOf(file) {
-  since = 0; ownShift = null; ownRunning = false;
-  $('log').textContent = ''; $('progress').hidden = true; $('go').disabled = false; $('stop').hidden = true;
+  since = 0; ownShift = null; ownRunning = false; live = null; todoNow = null; chatCount = CHAT_STEP;
+  clearLive(); $('progress').hidden = true; $('go').disabled = false; $('stop').hidden = true;
   $('run-error').textContent = '';
   poll();
 }
@@ -1401,11 +1628,11 @@ function renderFix(r) {
     return;
   }
   if (!writer) {
-    $('fix-msg').textContent = '선택한 설정은 읽기 전용이라 코드를 고칠 수 없습니다. 왼쪽에서 "코드 수정" 설정을 고르세요.';
+    $('fix-msg').textContent = '선택한 설정은 읽기 전용이라 코드를 고칠 수 없습니다. 위의 ⚙ 설정에서 "코드 수정" 설정을 고르세요.';
     return;
   }
   if (fix.ambiguous) {
-    $('fix-msg').textContent = '리뷰에서 수정 요청을 가져왔지만, 리뷰한 프로젝트 폴더를 알 수 없습니다 (같은 이름의 설정 파일이 여러 개이고 폴더가 서로 다릅니다). 왼쪽에서 선택한 설정의 프로젝트 폴더가 리뷰한 프로젝트와 같은지 확인한 뒤 실행하세요.';
+    $('fix-msg').textContent = '리뷰에서 수정 요청을 가져왔지만, 리뷰한 프로젝트 폴더를 알 수 없습니다 (같은 이름의 설정 파일이 여러 개이고 폴더가 서로 다릅니다). ⚙ 설정에서 선택한 설정의 프로젝트 폴더가 리뷰한 프로젝트와 같은지 확인한 뒤 실행하세요.';
     button('닫기', () => { fix = null; renderFix(r); });
     return;
   }
@@ -1417,7 +1644,7 @@ function renderFix(r) {
     });
     return;
   }
-  $('fix-msg').textContent = '리뷰에서 수정 요청을 가져왔습니다. 아래 내용을 확인하고 실행을 누르세요. 수정은 별도 브랜치(worktree)에 하는 것을 권합니다.';
+  $('fix-msg').textContent = '리뷰에서 수정 요청을 가져왔습니다. 아래 내용을 확인하고 보내세요. 수정은 별도 브랜치(worktree)에 하는 것을 권합니다.';
   button('닫기', () => { fix = null; renderFix(r); });
 }
 // Resume mode: continue a stopped run from the history table (like rig run --resume). The old
@@ -1443,8 +1670,8 @@ async function startResume(s) {
   resume = {id: s.id, file: s.resume_file, task: s.resume_task, status: s.status, why: reasonText(s), reason: s.reason,
             ci: s.ci_failed, saved};
   fix = null;
+  closeSheets();
   await select(resume.file).catch(e => { $('run-error').textContent = e.message; });
-  $('run-h').scrollIntoView({behavior: 'smooth'});
   $('fix-box').focus({preventScroll: true});
 }
 function endResume() {
@@ -1454,7 +1681,7 @@ function endResume() {
   $('task').value = saved.task; $('task').readOnly = false;
   $('worktree').checked = saved.worktree; $('worktree').disabled = false;
   $('inputs').hidden = false;
-  $('go').textContent = '실행';
+  $('go').textContent = '보내기';
   renderFix(rigs.find(x => x.file === selected));
 }
 function renderSelected() {
@@ -1600,12 +1827,37 @@ $('go').addEventListener('click', async () => {
   const body = resume ? {file: selected, resume: resume.id, dry: $('dry').checked, max_cost, worker}
     : {file: selected, task: $('task').value, inputs, dry: $('dry').checked, worktree: $('worktree').checked,
        max_cost, worker};
+  body.auto = autoChoice();
   try {
     await api('/api/run', body);
-    endResume();
-    since = 0; $('log').textContent = ''; poll();
+    if (resume) endResume(); else $('task').value = '';
+    fix = null; renderFix(rigs.find(x => x.file === selected));
+    stick = true; poll();
   } catch (e) { $('run-error').textContent = e.message; }
 });
+// Enter sends, Shift+Enter breaks the line; an Enter that ends a Korean syllable being typed does neither.
+$('task').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if (!$('go').disabled) $('go').click();
+});
+// 이어서 진행: how many more runs an agent may choose and start after one. Remembered per browser.
+const autoChoice = () => $('auto-on').checked ? Math.min(10, Math.max(1, Math.round(Number($('auto-n').value)) || 3)) : 0;
+try { const n = Number(localStorage.getItem('rig.auto') || 0); $('auto-on').checked = n > 0; if (n > 0) $('auto-n').value = n; } catch (e) {}
+for (const id of ['auto-on', 'auto-n']) $(id).addEventListener('change', async () => {
+  try { localStorage.setItem('rig.auto', String(autoChoice())); } catch (e) {}
+  if (ownRunning) { await api('/api/auto', {file: selected, auto: autoChoice()}).catch(e => { $('run-error').textContent = e.message; }); poll(); }
+});
+// "에이전트가 골라서 진행": choose the first one right now, with the runs that may follow it.
+async function letAgentChoose() {
+  $('run-error').textContent = '';
+  const worker = workerChoice();
+  try {
+    await api('/api/next', {file: selected, dry: $('dry').checked, worktree: $('worktree').checked, worker,
+      max_cost: worker === 'claude-code' ? '' : $('max-cost').value, auto: Math.max(0, autoChoice() - 1)});
+    stick = true; poll();
+  } catch (e) { $('run-error').textContent = e.message; }
+}
 
 $('stop').addEventListener('click', async () => {
   try { await api('/api/stop', {file: selected}); poll(); } catch (e) { $('run-error').textContent = e.message; }
@@ -1622,22 +1874,29 @@ async function poll() {
   const s = await api('/api/run?file=' + encodeURIComponent(file || '') + '&since=' + since).catch(() => null);
   if (!s || file !== selected) return;  // the selection changed meanwhile: showRunOf polls again
   renderOthers(s.others);
+  nextNow = s.next || null;
+  const choosing = !!(nextNow && nextNow.choosing);
   if (s.status === 'idle') {
+    $('stop').hidden = !choosing; $('go').disabled = choosing;
+    renderNext();
     // Nothing of this rig yet; look again while others run (they may finish and free the folder).
-    if (s.others && s.others.length) polling = setTimeout(poll, 3000);
+    if (choosing) polling = setTimeout(poll, 1000);
+    else if (s.others && s.others.length) polling = setTimeout(poll, 3000);
     return;
   }
-  $('progress').hidden = false;
+  if (live && live.seq !== s.seq && since) { since = 0; live = null; clearLive(); return poll(); }  // a new run took over
+  live = s;
   $('pill').className = 'pill ' + s.status; $('pill').textContent = LABEL[s.status] || s.status;
-  $('run-title').textContent = s.file + ' · ' + s.task.split('\n')[0].slice(0, 80) + (s.dry ? ' (dry)' : '')
-    + (s.worker === 'claude-code' && !s.dry ? ' · Claude Code 구독' : '');
-  if (s.lines.length) { const log = $('log'); log.textContent += s.lines.join('\n') + '\n'; log.scrollTop = log.scrollHeight; since = s.total; }
+  $('run-title').textContent = [s.dry && 'dry', s.worker === 'claude-code' && !s.dry && 'Claude Code 구독'].filter(Boolean).join(' · ');
+  $('live-ask').replaceChildren(...askText(s.task, s.chosen));
+  $('auto-left').textContent = s.status === 'running' && s.auto ? `이 작업 뒤로 최대 ${s.auto}번 더` : '';
+  if (s.lines.length) { addSteps(s.lines); const log = $('log'); log.textContent += s.lines.join('\n') + '\n'; log.scrollTop = log.scrollHeight; since = s.total; }
   const link = $('report-link');
   link.hidden = !(s.shift_id && s.status !== 'running');
   if (s.shift_id) link.href = '/shifts/' + encodeURIComponent(s.shift_id) + '/report';
-  $('go').disabled = s.status === 'running';
-  $('stop').hidden = s.status !== 'running';
-  $('stop').disabled = !!(s.cost && s.cost.stopping);
+  $('go').disabled = s.status === 'running' || choosing;
+  $('stop').hidden = s.status !== 'running' && !choosing;
+  $('stop').disabled = s.status === 'running' && !!(s.cost && s.cost.stopping);
   if (s.worker === 'claude-code' && !s.dry) {
     $('run-cost').textContent = 'API 크레딧 안 씀' + (s.cost && s.cost.stopping ? (s.status === 'running' ? ' · 중지 중' : ' · 중지됨') : '');
   } else if (s.cost) {
@@ -1648,9 +1907,117 @@ async function poll() {
   if (s.shift_id) ownShift = s.shift_id;
   if (ownRunning && s.status !== 'running') finished(s.shift_id || '', s.status === 'done' ? 'done' : s.status);
   if (ownRunning !== (s.status === 'running')) { ownRunning = s.status === 'running'; renderShifts(); }  // the resume buttons
-  if (s.status === 'running') polling = setTimeout(poll, 1000); else { loadShifts(); loadTodo(); }
+  renderLive(); renderNext();
+  if (s.status === 'running' || choosing) polling = setTimeout(poll, 1000);
+  if (s.status !== 'running' && settled !== s.seq) { settled = s.seq; loadShifts(); loadTodo(); }
 }
 let ownShift = null, ownRunning = false;
+let settled = 0;  // the run whose end was already picked up in the history and the backlog
+
+// --- the conversation -------------------------------------------------------------------------
+// Each run is a request and an answer: finished ones from the history (their answer read once),
+// the one going on from its log, and at the end what could come next.
+const CHAT_STEP = 5;
+let live = null, nextNow = null, chatCount = CHAT_STEP, chatSig = '', stick = true;
+const answers = new Map();  // shift id -> {task, answer}, or null while it's being read
+$('messages').addEventListener('scroll', () => { const m = $('messages'); stick = m.scrollHeight - m.scrollTop - m.clientHeight < 80; });
+function toEnd() { if (stick) $('messages').scrollTop = $('messages').scrollHeight; }
+function askText(task, chosen) {
+  if (task.startsWith('TODO 항목 처리: ')) task = task.split('\n')[0];  // the rest is the same for every item
+  return [...(chosen ? [el('span', {class: 'by'}, '🤖 에이전트가 고른 작업 · ' + chosen)] : []), task];
+}
+function clearLive() { $('log').textContent = ''; $('live-steps').textContent = ''; $('live-now').textContent = ''; }
+// The log's lines as what the hands say to each other; the tool calls only as what's going on now.
+function addSteps(lines) {
+  const step = (who, text, bad) => $('live-steps').append(el('li', {class: bad ? 'bad' : ''}, ...(who ? [el('b', {}, who), ' '] : []), text));
+  for (const line of lines) {
+    let m;
+    if ((m = /^\s+· (\S+)\s+(.*)/.exec(line))) { $('live-now').textContent = `${m[1]} · ${m[2]}`; continue; }
+    if ((m = /^\s+▶ (\S+)/.exec(line))) step(m[1], '시작합니다');
+    else if ((m = /^\s+↳ (\S+)\s*(.*)/.exec(line))) step(`foreman → ${m[1]}`, m[2]);
+    else if ((m = /^\s+■ (\S+)\s+\[(\w+)/.exec(line))) step(m[1], m[2] === 'end_turn' ? '끝냈습니다' : `끝까지 못 했습니다 (${m[2]})`, m[2] !== 'end_turn');
+    else if ((m = /^\s*((?:PR |✗ |⚠ |■ stop|changes are on|다음 작업으로 고름).*)/.exec(line))) step('', m[1], m[1][0] === '✗');
+  }
+}
+// The run started here shows below the history until the history has it.
+function renderLive() {
+  const recorded = live && live.status !== 'running' && (shiftRows || []).some(r => r.id === live.shift_id && !r.machine && !r.running);
+  $('progress').hidden = !live || recorded;
+  if (live && live.status !== 'running') $('live-now').textContent = '';
+  toEnd();
+}
+function renderChat() {
+  const r = rigs.find(x => x.file === selected);
+  if (!r || !shiftRows) return;
+  const all = shiftRows.filter(s => s.rig === r.name && !(s.id === ownShift && !s.machine && ownRunning));
+  const rows = all.slice(0, chatCount).reverse();
+  for (const s of rows) if (!s.machine && !s.running && !answers.has(s.id)) {
+    answers.set(s.id, null);
+    api('/shifts/' + encodeURIComponent(s.id) + '/answer').catch(() => ({task: '', answer: ''})).then(a => { answers.set(s.id, a); renderChat(); });
+  }
+  const sig = JSON.stringify([rows, rows.map(s => !!answers.get(s.id)), ownRunning, all.length]);
+  if (sig === chatSig) return;  // nothing new: what's opened or selected stays
+  chatSig = sig;
+  $('chat-more').hidden = all.length <= chatCount;
+  $('chat-history').replaceChildren(...rows.flatMap(turn));
+  toEnd();
+}
+$('chat-more').addEventListener('click', () => { chatCount += CHAT_STEP; stick = false; renderChat(); });
+function turn(s) {
+  const read = s.machine ? null : answers.get(s.id);
+  const ask = el('div', {class: 'msg me'}, ...askText((read && read.task) || s.task || '(요구사항 없음)', s.chosen));
+  const them = el('div', {class: 'msg them'});
+  const head = el('div', {class: 'row'}, el('span', {class: 'pill ' + s.status}, LABEL[s.status] || s.status), prLinks(s.prs));
+  them.append(head);
+  if (s.title) them.append(changeTitle(s));
+  const why = s.ci_failed ? 'CI 실패: ' + s.ci_failed.checks : reasonText(s);
+  if (why) them.append(el('div', {class: 'small status-bad'}, why));
+  if (read && read.answer) them.append(...folded(rich(read.answer)));
+  them.append(el('div', {class: 'meta'}, [shiftTime(s.id), s.machine && '🖥 ' + s.machine, s.cost].filter(Boolean).join(' · ')), shiftLinks(s));
+  return [ask, them];
+}
+// A long answer shows its start, with a button for the rest.
+function folded(body) {
+  if (body.textContent.length < 500 && body.children.length < 9) return [body];
+  body.classList.add('clamp');
+  const more = el('button', {type: 'button', class: 'link-btn', onclick: () => { more.textContent = body.classList.toggle('clamp') ? '전체 보기' : '접기'; }}, '전체 보기');
+  return [body, more];
+}
+// The little Markdown hands write: headings, lists, code blocks and `code`; everything as text.
+function rich(text) {
+  const box = el('div', {class: 'rich'});
+  let list = null, code = null;
+  for (const line of text.split('\n')) {
+    if (/^\s*```/.test(line)) { if (code) code = null; else { code = el('pre', {class: 'log'}); box.append(code); } list = null; continue; }
+    if (code) { code.append(line + '\n'); continue; }
+    const item = /^\s*(?:[-*]|\d+[.)])\s+(.*)/.exec(line), head = /^#{1,6}\s+(.*)/.exec(line);
+    if (item) { if (!list) { list = el('ul'); box.append(list); } list.append(el('li', {}, ...inlineCode(item[1]))); continue; }
+    list = null;
+    if (head) box.append(el('p', {}, el('b', {}, ...inlineCode(head[1]))));
+    else if (line.trim()) box.append(el('p', {}, ...inlineCode(line)));
+  }
+  return box;
+}
+// The end of the conversation: the agent is choosing, why it stopped, or what could be done next.
+function renderNext() {
+  const box = $('next-box');
+  const busy = ownRunning || (live && live.status === 'running');
+  const said = [];
+  if (nextNow && nextNow.choosing) said.push(el('div', {class: 'msg them'}, '🤖 결과를 보고 다음 작업을 고르는 중입니다…'));
+  else if (!busy && !resume) {
+    if (nextNow && nextNow.note) said.push(el('div', {class: 'msg them'}, '🤖 ' + nextNow.note));
+    const items = todoNow ? todoNow.backlog.slice(0, 3) : [];
+    if (items.length) said.push(el('div', {class: 'msg them'}, '다음에 할 일을 골라 주세요. 에이전트에게 맡겨도 됩니다.',
+      el('div', {class: 'picks'}, el('button', {type: 'button', class: 'primary', onclick: letAgentChoose}, '🤖 에이전트가 골라서 진행'),
+        ...items.map(it => el('button', {type: 'button', class: 'secondary', onclick: () => useTodo(it.title)}, ...inlineCode(it.title))),
+        ...(todoNow.backlog.length > 3 ? [el('button', {type: 'button', class: 'link-btn', onclick: () => { showView('todo'); openSheet('board'); }}, `할 일 ${todoNow.backlog.length}개 모두 보기`)] : []))));
+  }
+  const sig = said.map(x => x.textContent).join('|');
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.replaceChildren(...said);
+  toEnd();
+}
 
 let shiftRows = null;  // the last /api/shifts result; the filter re-renders from it
 async function loadShifts() {
@@ -1668,6 +2035,7 @@ const dirSet = ws => JSON.stringify([...new Set(ws.map(w => w.dir))].sort());
 const RESUME_PROBLEM = {no_rig: '이어 하기 불가 · 같은 이름의 설정 파일이 없음', many_rigs: '이어 하기 불가 · 같은 이름의 설정 파일이 여러 개'};
 function renderShifts() {
   if (!shiftRows) return;
+  renderChat(); renderLive();
   const body = $('shifts'); body.textContent = '';
   const empty = text => body.append(el('tr', {}, el('td', {colspan: '5', class: 'muted small'}, text)));
   renderTabs();
@@ -1686,21 +2054,26 @@ function renderShifts() {
     if (why) state.append(el('div', {class: 'small muted why', title: why}, why));
     if (s.findings) state.append(el('div', {class: 'small muted'}, '발견 ' + s.findings));
     if (s.ci_failed) state.append(el('div', {class: 'small ci-failed', title: s.ci_failed.checks}, 'CI 실패: ' + s.ci_failed.checks));
-    const links = el('span', {class: 'row links'});
-    if (s.log) links.append(el('a', {href: '#viewer', onclick: e => { e.preventDefault(); openLog(s.id); }}, '로그'));
-    if (s.machine) links.append(el('span', {class: 'small muted', title: '로그와 리포트는 그 PC에만 있습니다'}, '다른 PC'));
-    else if (!s.running) links.append(el('a', {href: '/shifts/' + encodeURIComponent(s.id) + '/report', target: '_blank'}, '리포트'));
-    if (s.resumable && s.resume_file) {
-      const label = s.ci_failed ? 'CI 고치기' : '이어 하기';
-      const b = el('button', {type: 'button', class: 'secondary resume', 'aria-label': `실행 ${s.id} ${label}`, onclick: () => startResume(s)}, label);
-      if (ownRunning) { b.disabled = true; b.title = '실행 중에는 이어 할 수 없습니다'; }
-      links.append(b);
-    } else if (s.resume_problem) {
-      links.append(el('span', {class: 'small muted'}, RESUME_PROBLEM[s.resume_problem] || ''));
-    }
+    const links = shiftLinks(s);
     body.append(el('tr', {},
       taskCell(s), state, el('td', {class: 'prs'}, prLinks(s.prs)), el('td', {class: 'num'}, s.cost), el('td', {}, links)));
   }
+}
+// What can be opened or done for a shift: its log, its report, continuing it.
+function shiftLinks(s) {
+  const links = el('span', {class: 'row links'});
+  if (s.log) links.append(el('a', {href: '#viewer', onclick: e => { e.preventDefault(); openLog(s.id); }}, '로그'));
+  if (s.machine) links.append(el('span', {class: 'small muted', title: '로그와 리포트는 그 PC에만 있습니다'}, '다른 PC'));
+  else if (!s.running) links.append(el('a', {href: '/shifts/' + encodeURIComponent(s.id) + '/report', target: '_blank'}, '리포트'));
+  if (s.resumable && s.resume_file) {
+    const label = s.ci_failed ? 'CI 고치기' : '이어 하기';
+    const b = el('button', {type: 'button', class: 'secondary resume', 'aria-label': `실행 ${s.id} ${label}`, onclick: () => startResume(s)}, label);
+    if (ownRunning) { b.disabled = true; b.title = '실행 중에는 이어 할 수 없습니다'; }
+    links.append(b);
+  } else if (s.resume_problem) {
+    links.append(el('span', {class: 'small muted'}, RESUME_PROBLEM[s.resume_problem] || ''));
+  }
+  return links;
 }
 // Pages of the history: newest first, PAGE_SIZE runs each; the page stays put while the list refreshes.
 const PAGE_SIZE = 15;
@@ -1729,15 +2102,18 @@ function renderPager(pages, total) {
   const from = (histPage - 1) * PAGE_SIZE + 1;
   nav.append(el('span', {class: 'small muted range'}, `${from}–${Math.min(histPage * PAGE_SIZE, total)} / ${total}`));
 }
+// "serve: …" with its area as a chip; the request itself for a run that named no change.
+function changeTitle(s) {
+  const head = el('div', {class: 'change'});
+  const m = s.title && /^([^:：\s][^:：]{0,24})[:：]\s*(.+)$/.exec(s.title);
+  if (m) head.append(el('span', {class: 'area'}, m[1]), m[2]); else head.append(s.title || s.task || '(요구사항 없음)');
+  return head;
+}
 // The request column, in three lines: what the run changed (its TITLE, the PR's title) with
 // its area as a chip, or the request itself while it runs or when it named no change; then the
 // request (when there was a title); then when, which setting and which project.
 function taskCell(s) {
-  const head = el('div', {class: 'change'});
-  const title = s.title || s.task || '(요구사항 없음)';
-  const m = s.title && /^([^:：\s][^:：]{0,24})[:：]\s*(.+)$/.exec(s.title);
-  if (m) head.append(el('span', {class: 'area'}, m[1]), m[2]); else head.append(title);
-  const cell = el('td', {class: 'task'}, head);
+  const cell = el('td', {class: 'task'}, changeTitle(s));
   if (s.title && s.task) cell.append(el('div', {class: 'ask', title: s.task}, '요청 · ' + s.task));
   const where = s.workspaces.length ? s.workspaces.map(w => w.name || baseName(w.dir)).join(' · ') : '';
   cell.append(el('div', {class: 'meta', title: s.id + (s.workspaces.length ? '\n' + s.workspaces.map(w => w.dir).join('\n') : '')},
@@ -1803,27 +2179,26 @@ function prsFromLog(text) {
   for (const m of text.matchAll(/PR (?:opened|updated): (\S+\/pull\/(\d+))/g)) out.push({url: m[1], number: Number(m[2]), state: 'open'});
   return out;
 }
-// A run that starts elsewhere (rig run in a terminal) opens in the log panel by itself, unless
-// another running one is already open there. Runs started from this page show above instead.
-const followed = new Set();
+// Runs started elsewhere (rig run in a terminal) show in the conversation as running; say when they end.
+let elsewhere = new Set();
 function follow(rows) {
-  for (const s of rows) {
-    if (!s.running || !s.log || followed.has(s.id) || s.id === ownShift) continue;
-    followed.add(s.id);
-    if (!viewing || !vRunning) openLog(s.id, false);
+  const now = new Set(rows.filter(s => s.running && s.id !== ownShift).map(s => s.id));
+  for (const id of elsewhere) {
+    const s = rows.find(r => r.id === id);
+    if (s && !s.running && id !== ownShift && id !== viewing) finished(id, s.status, reasonText(s));
   }
+  elsewhere = now;
 }
 // Pick up runs started elsewhere (rig run in a terminal) and ones that finished.
 setInterval(() => { if (!document.hidden) loadShifts().catch(() => {}); }, 5000);
 
 let viewing = null, vSince = 0, vTimer = null, vRunning = false;
-function openLog(id, scroll = true) {
+function openLog(id) {
   viewing = id; vSince = 0; vRunning = false; $('v-log').textContent = ''; $('v-pr').textContent = '';
   const row = (shiftRows || []).find(r => r.id === id);
   $('viewer-h').textContent = '실행 로그 · ' + id + (row && (row.title || row.task) ? ' · ' + (row.title || row.task) : '');
   $('v-report').href = '/shifts/' + encodeURIComponent(id) + '/report';
-  $('viewer').hidden = false;
-  if (scroll) $('viewer').scrollIntoView({behavior: 'smooth'});
+  openSheet('viewer');
   pollLog();
 }
 async function pollLog() {
@@ -1863,7 +2238,8 @@ $('notify').addEventListener('click', async () => {
   notifyButton();
 });
 notifyButton();
-$('v-close').addEventListener('click', () => { viewing = null; clearTimeout(vTimer); $('viewer').hidden = true; });
+$('v-close').addEventListener('click', () => $('viewer').close());
+$('viewer').addEventListener('close', () => { viewing = null; clearTimeout(vTimer); });
 
 // Skin: 기본 (follows the system's light/dark) or 터미널; remembered per browser, applied in <head> before paint.
 $('skin').value = document.documentElement.dataset.skin || '';
@@ -1878,6 +2254,7 @@ function workerChanged() {
   const cc = workerChoice() === 'claude-code';
   // The subscription isn't billed per call, so the cost limit doesn't apply there.
   document.querySelector('.cost-field').hidden = cc;
+  $('opts-sum').textContent = '· ' + (cc ? 'Claude Code 구독' : 'API 키');
   try { localStorage.setItem('rig.worker', workerChoice()); } catch (e) {}
 }
 for (const r of document.querySelectorAll('input[name=worker]')) r.addEventListener('change', workerChanged);
@@ -1906,6 +2283,7 @@ async function start() {
     history.replaceState(null, '', '/');  // a reload shouldn't overwrite edits to the task
   }
   await loadRigs().catch(e => { $('rigs').textContent = e.message; });
+  if (!rigs.length) openSheet('settings');  // nothing to talk to yet
 }
 start().then(loadTodo);
 loadWorkers();

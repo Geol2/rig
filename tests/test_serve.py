@@ -794,7 +794,7 @@ def test_run_api_passes_resume(server, monkeypatch):
     app, base = server
     got = {}
 
-    def start(name, task, inputs, dry, use_worktree, max_cost=None, resume=None, worker="api"):
+    def start(name, task, inputs, dry, use_worktree, max_cost=None, resume=None, worker="api", auto=0):
         got.update(name=name, task=task, resume=resume, max_cost=max_cost, worker=worker)
         if resume == "bad":
             raise ResumeError("shift bad finished ok; nothing to resume")
@@ -965,7 +965,8 @@ def test_each_rig_file_has_its_own_run(server):
     assert state["task"] == "look" and state["status"] == "running"
     assert sorted(state["others"]) == ["fix.rig.yaml", "fix2.rig.yaml"]
     assert call(base + "/api/run?file=other.yaml")[1] == {
-        "status": "idle", "file": "other.yaml", "others": ["review.rig.yaml", "fix.rig.yaml", "fix2.rig.yaml"]}
+        "status": "idle", "file": "other.yaml", "others": ["review.rig.yaml", "fix.rig.yaml", "fix2.rig.yaml"],
+        "next": None}
     assert call(base + "/api/run")[1]["file"] == "fix2.rig.yaml"  # no file: the last one started
 
     assert call(base + "/api/stop", {"file": "fix.rig.yaml"})[0] == 200
@@ -1139,3 +1140,13 @@ def test_delete_setting_moves_it_aside(server):
     assert not (app.root / "review.rig.yaml").exists() and (app.root / data["moved_to"]).is_file()
     assert call(base + "/api/rigs")[1] == []
     assert call(base + "/api/delete-rig", {"file": "review.rig.yaml"})[0] == 400
+
+
+def test_page_is_a_conversation_with_settings_behind_a_button(server):
+    page = call(server[1] + "/")[1]
+    main, rest = page.split("</main>")[0], page.split("</main>")[1]
+    assert 'id="settings-open"' in main and 'id="messages"' in main and 'id="task"' in main and 'id="auto-on"' in main
+    assert 'id="rigs"' not in main and 'id="shifts"' not in main  # in the dialogs
+    assert '<dialog class="sheet" id="settings"' in rest and '<dialog class="sheet wide" id="board"' in rest
+    ids = __import__("re").findall(r'[ (]id="([\w-]+)"', page.split("<script>\nconst")[0])
+    assert len(ids) == len(set(ids))

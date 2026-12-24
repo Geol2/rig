@@ -32,6 +32,24 @@ def stated_title(output: str) -> str | None:
     return title or None
 
 
+def answer_of(shift_dir: Path, summary: dict[str, Any], limit: int = 20_000) -> str:
+    """What the shift answered: its final hands' replies without their TITLE lines."""
+    parts = []
+    for key in summary.get("final") or []:
+        if not isinstance(key, str) or not re.fullmatch(r"[\w-]+(?:#\d+)?", key):
+            continue  # hand names only: never a path out of the shift folder
+        try:
+            with open(shift_dir / f"{key.replace('#', '-')}.md", encoding="utf-8", errors="replace") as f:
+                text = f.read(limit).strip()
+        except OSError:
+            continue
+        if stated_title(text):
+            text = "\n".join(text.splitlines()[1:]).strip()
+        if text:
+            parts.append(text)
+    return "\n\n".join(parts)[:limit]
+
+
 def title_of(shift_dir: Path, summary: dict[str, Any]) -> str | None:
     """What a shift changed, in a line: shift.json's `title`, or for shifts recorded before it
     was kept, the TITLE line of a final hand's reply (<key>.md, only its start is read)."""
