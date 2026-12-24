@@ -39,7 +39,7 @@ def test_home_source_reads_the_users_claude_folder(tmp_path, monkeypatch):
     home = tmp_path / "home-claude"
     (home / "skills" / "a").mkdir(parents=True)
     (home / "skills" / "a" / "SKILL.md").write_text("x", encoding="utf-8")
-    (home / "CLAUDE.md").write_text("내 규칙\n", encoding="utf-8")
+    (home / "CLAUDE.md").write_bytes("내 규칙\n".encode())  # no newline translation on Windows
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
     folders = rules.folders(Rig.model_validate({"name": "t", "hands": {"a": {"role": "r"}}, "rules": {"from": "home"}}).rules,
                             {".": tmp_path}, tmp_path)
