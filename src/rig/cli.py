@@ -110,6 +110,16 @@ def _interrupted(shift_id: str | None, shift_dir: Path | None) -> str:
             f"changes are on branch {branch}{more} — continue with: rig run --resume {shift_id}")
 
 
+def _share(shifts_dir: Path) -> None:
+    """Send the summary to the shared history if it's set up (rig.remote); never fails the run."""
+    from rig import remote
+
+    try:
+        remote.push(shifts_dir)
+    except (remote.RemoteError, OSError) as e:
+        print(f"! 다른 PC와 함께 보는 기록에 올리지 못했습니다(다음 실행 때 다시 보냄): {e}", file=sys.stderr)
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     from rig import publish
     from rig.hand import ClaudeWorker, EchoWorker
@@ -186,6 +196,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         else:
             print(_interrupted(None, None), file=sys.stderr)
         sys.exit(130)
+    _share(path.resolve().parent / ".rig" / "shifts")
     for r in shift.finals:
         print(f"\n── {r.name} ──\n{r.output}")
     committed = shift.committed()

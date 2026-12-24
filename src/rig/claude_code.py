@@ -39,7 +39,8 @@ def find_claude() -> str | None:
 
 
 def child_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in API_CREDENTIALS}
+    # RIG_SYNC_TOKEN (rig.remote) is rig's own; the model's process has no use for it.
+    env = {k: v for k, v in os.environ.items() if k not in (*API_CREDENTIALS, "RIG_SYNC_TOKEN")}
     env["MCP_TOOL_TIMEOUT"] = str(TOOL_TIMEOUT_MS)
     return env
 
