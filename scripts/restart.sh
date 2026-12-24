@@ -23,7 +23,7 @@ port="${PORT:-8000}"
 
 rig_page() { curl -s "http://localhost:$port/" 2>/dev/null | grep -q '<title>rig</title>'; }
 # A run started on the page lives inside that server: stopping it stops the run.
-page_busy() { curl -s "http://localhost:$port/api/run" 2>/dev/null | grep -q '"status": "running"\|"others": \["'; }
+page_busy() { curl -s "http://localhost:$port/api/run" 2>/dev/null | grep -q '"status": "running"\|"others": \["\|"choosing": true'; }
 stop_port() {
   if command -v powershell.exe >/dev/null 2>&1; then  # Windows: the server is a python.exe, not rig.exe
     powershell.exe -NoProfile -Command "Get-NetTCPConnection -LocalPort $1 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id \$_.OwningProcess -Force }" >/dev/null 2>&1
