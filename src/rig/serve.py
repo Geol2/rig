@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import yaml
 from pydantic import ValidationError
 
-from rig import publish, report, rules
+from rig import publish, remote, report, rules
 from rig.cost import Meter, price_warnings, usd
 from rig.graph import layers
 from rig.runner import (CI_FAILED, PROGRESS_LOG, Resume, ShiftEvent, ci_failed_pr, live, load_resume,
@@ -137,6 +137,7 @@ class App:
         # Held from the "already running" check until the new run is started, so two POSTs can't both start one.
         self._lock = threading.Lock()
         self.pr_states = PrStates(self.root)
+        self.remote = remote.Remote(self.shifts_dir)  # the other PCs' history, when it's set up
 
     @property
     def run(self) -> Run | None:
@@ -363,6 +364,7 @@ class App:
         except Exception as e:  # shown in the page; the server keeps running
             run.log(f"✗ {type(e).__name__}: {e}")
             run.status = "failed"
+        self.remote.refresh(now=True)
 
     def stop(self, file: str | None = None) -> None:
         run = self._run_of(file)
@@ -409,6 +411,31 @@ class App:
                              "unpriced": m.unpriced, "stopping": m.stop_reason}}
 
     # --- history ---------------------------------------------------------------------------------
+
+    def history(self) -> list[dict[str, Any]]:
+        """This PC's shifts and, when it's set up, the other PCs' (summaries only), newest first."""
+        self.remote.refresh()
+        others = [self._remote_row(r) for r in (self.remote.rows if remote.enabled() else [])]
+        return sorted([*self.shifts(), *others], key=lambda r: r["id"], reverse=True)
+
+    def _remote_row(self, r: dict[str, Any]) -> dict[str, Any]:
+        """Another PC's shift in the shape of a `shifts` row, without what only that PC has."""
+        urls = [m for m in (remote.PR_URL.fullmatch(str(u)) for u in r.get("prUrls") or []) if m]
+        cost = r.get("costUsd")
+        return {
+            "id": str(r["shiftId"]), "rig": str(r.get("rig") or ""), "ok": r.get("status") == "ok",
+            "task": str(r.get("task") or ""), "title": str(r.get("title") or ""),
+            "cost": usd(cost) if isinstance(cost, (int, float)) else "", "findings": 0, "running": False,
+            "status": str(r.get("status") or ""), "reason": None, "log": False,
+            "prs": self._prs({"prs": [{"url": m.group(0), "number": int(m.group(1))} for m in urls]}),
+            "ci_failed": None, "workspaces": [], "resumable": False, "resume_file": None,
+            "resume_problem": None, "resume_task": "", "machine": str(r["machine"]),
+        }
+
+    def sync_state(self) -> dict[str, Any]:
+        """Whether the shared history is on, this PC's name in it, and what went wrong last."""
+        on = remote.enabled()
+        return {"enabled": on, "machine": remote.machine() if on else None, "error": self.remote.error if on else None}
 
     def shifts(self) -> list[dict[str, Any]]:
         if not self.shifts_dir.is_dir():
@@ -813,7 +840,9 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                     q = parse_qs(url.query)
                     return self._json(200, app.run_state(int(q.get("since", ["0"])[0]), q.get("file", [""])[0] or None))
                 if url.path == "/api/shifts":
-                    return self._json(200, app.shifts())
+                    return self._json(200, app.history())
+                if url.path == "/api/sync":
+                    return self._json(200, app.sync_state())
                 if url.path == "/api/finding":
                     q = parse_qs(url.query)
                     return self._json(200, app.finding(q.get("shift", [""])[0], int(q.get("n", ["-1"])[0])))
@@ -1196,6 +1225,7 @@ button.resume{padding:2px 10px;font-size:13px;white-space:nowrap}
       <thead><tr><th>요구사항</th><th>상태</th><th>PR</th><th class="num">비용</th><th></th></tr></thead>
       <tbody id="shifts"></tbody>
     </table></div>
+    <p class="small muted" id="sync-note" style="margin:0" hidden></p>
     <nav class="pager" id="hist-pager" aria-label="지난 실행 페이지"></nav>
     <div class="row"><p class="small muted" style="margin:0">터미널에서 <code>rig run</code>으로 시작한 실행도 새로고침 없이 여기 나타나고, 아래 로그 창에 자동으로 열립니다. 끝나면 탭 제목에 표시됩니다.</p>
       <button class="secondary" id="notify" type="button" hidden>끝나면 알림 받기</button></div>
@@ -1625,6 +1655,10 @@ let ownShift = null, ownRunning = false;
 let shiftRows = null;  // the last /api/shifts result; the filter re-renders from it
 async function loadShifts() {
   shiftRows = await api('/api/shifts');
+  const sync = await api('/api/sync').catch(() => ({enabled: false}));
+  $('sync-note').hidden = !sync.enabled;
+  if (sync.enabled) $('sync-note').textContent = `기록 공유 켜짐 (이 PC: ${sync.machine})` + (sync.error ? ' · ' + sync.error : '');
+  $('sync-note').className = 'small ' + (sync.error ? 'status-bad' : 'muted');
   renderShifts();
   follow(shiftRows);
 }
@@ -1654,7 +1688,8 @@ function renderShifts() {
     if (s.ci_failed) state.append(el('div', {class: 'small ci-failed', title: s.ci_failed.checks}, 'CI 실패: ' + s.ci_failed.checks));
     const links = el('span', {class: 'row links'});
     if (s.log) links.append(el('a', {href: '#viewer', onclick: e => { e.preventDefault(); openLog(s.id); }}, '로그'));
-    if (!s.running) links.append(el('a', {href: '/shifts/' + encodeURIComponent(s.id) + '/report', target: '_blank'}, '리포트'));
+    if (s.machine) links.append(el('span', {class: 'small muted', title: '로그와 리포트는 그 PC에만 있습니다'}, '다른 PC'));
+    else if (!s.running) links.append(el('a', {href: '/shifts/' + encodeURIComponent(s.id) + '/report', target: '_blank'}, '리포트'));
     if (s.resumable && s.resume_file) {
       const label = s.ci_failed ? 'CI 고치기' : '이어 하기';
       const b = el('button', {type: 'button', class: 'secondary resume', 'aria-label': `실행 ${s.id} ${label}`, onclick: () => startResume(s)}, label);
@@ -1706,7 +1741,7 @@ function taskCell(s) {
   if (s.title && s.task) cell.append(el('div', {class: 'ask', title: s.task}, '요청 · ' + s.task));
   const where = s.workspaces.length ? s.workspaces.map(w => w.name || baseName(w.dir)).join(' · ') : '';
   cell.append(el('div', {class: 'meta', title: s.id + (s.workspaces.length ? '\n' + s.workspaces.map(w => w.dir).join('\n') : '')},
-    [shiftTime(s.id), s.rig, where].filter(Boolean).join(' · ')));
+    [shiftTime(s.id), s.machine && '🖥 ' + s.machine, s.rig, where].filter(Boolean).join(' · ')));
   return cell;
 }
 // "20261021-101500" -> "10/21 10:15"; anything else as it is.
@@ -1716,8 +1751,8 @@ function shiftTime(id) {
 }
 // One tab per project (the set of folders a run worked on), newest first, plus 전체.
 // Runs from before folders were recorded go under 기타.
-const projectKey = s => s.workspaces.length ? dirSet(s.workspaces) : 'other';
-const projectLabel = s => s.workspaces.length ? s.workspaces.map(w => w.name || baseName(w.dir)).join(' · ') : '기타';
+const projectKey = s => s.machine ? 'pc:' + s.machine : s.workspaces.length ? dirSet(s.workspaces) : 'other';
+const projectLabel = s => s.machine ? s.machine : s.workspaces.length ? s.workspaces.map(w => w.name || baseName(w.dir)).join(' · ') : '기타';
 // A small colored badge with the project's first letter, the same color every time.
 function badge(label) {
   let h = 0;

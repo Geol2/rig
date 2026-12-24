@@ -105,6 +105,13 @@ def copy_of(factory, name: str, make) -> Callable[[Path], Path]:
     return copy
 
 
+@pytest.fixture(autouse=True)
+def no_shared_history(monkeypatch):
+    """Tests never send shifts to the real server, even on a PC where rig.remote is set up."""
+    for name in ("RIG_SYNC_TOKEN", "RIG_SYNC_URL", "RIG_MACHINE"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def no_background_git(repo: Path) -> None:
     """Turn off git's automatic maintenance, which can still be writing in .git (a lock file
     that comes and goes) while copy_of copies the template."""
