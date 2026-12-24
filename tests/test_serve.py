@@ -1114,7 +1114,7 @@ def test_project_rules_shown_and_toggled(server):
     assert rules_of() == {"enabled": False, "files": [], "claude": {"skills": 0, "commands": 0, "agents": 0}}
     (app.root / "proj" / "CLAUDE.md").write_bytes(b"rule\n")  # no newline translation on Windows
     path = app.root / "review.rig.yaml"
-    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))  # saved on Windows
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))  # saved with CRLF, on any OS
     assert rules_of()["files"] == [{"workspace": "", "file": "CLAUDE.md", "chars": 5}]
     assert call(base + "/api/project-rules", {"file": "review.rig.yaml", "enabled": True})[0] == 200
     assert rules_of()["enabled"] and b"\nproject_rules: true\r\n" in path.read_bytes() and b"\r\r" not in path.read_bytes()
