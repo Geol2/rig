@@ -63,6 +63,32 @@ class SearchPolicy(BaseModel):
         return ignore
 
 
+class Rules(BaseModel):
+    """Where the hands' working rules come from (rig.rules): the user's ~/.claude, the project's
+    own CLAUDE.md / AGENTS.md, or a GitHub repository, pinned to `commit` once looked at."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    from_: Literal["home", "project", "git"] = Field(alias="from")
+    repo: str | None = None    # git: owner/name on github.com
+    ref: str | None = None     # git: branch or tag; default branch when unset
+    commit: str | None = None  # git: the commit hands read; the newest of `ref` when unset
+
+    @model_validator(mode="after")
+    def _git_needs_repo(self) -> Rules:
+        from rig.rules import COMMIT, check_repo
+
+        if self.from_ == "git":
+            if not self.repo:
+                raise ValueError("rules from git needs repo (owner/name)")
+            check_repo(self.repo, self.ref)
+            if self.commit and not COMMIT.fullmatch(self.commit):
+                raise ValueError(f"rules.commit is not a commit id: {self.commit!r}")
+        elif self.repo or self.ref or self.commit:
+            raise ValueError("rules.repo, ref and commit only go with from: git")
+        return self
+
+
 class Publish(BaseModel):
     """After a --worktree shift: open a pull request for its branch, and optionally merge it."""
 
@@ -265,8 +291,16 @@ class Rig(BaseModel):
     search: SearchPolicy = Field(default_factory=SearchPolicy)
     # Stop the shift once its estimated cost reaches this many USD (see cost.Meter).
     max_cost_usd: float | None = Field(default=None, gt=0)
-    # Add the projects' CLAUDE.md / .claude/CLAUDE.md / AGENTS.md to every hand's role (rig.rules).
+    # Working rules added after every hand's role: from ~/.claude, the project or a GitHub repo (rig.rules).
+    rules: Rules | None = None
+    # Older form of `rules: {from: project}`.
     project_rules: bool = False
+
+    @model_validator(mode="after")
+    def _old_project_rules(self) -> Rig:
+        if self.project_rules and self.rules is None:
+            self.rules = Rules(from_="project")
+        return self
     publish: Publish = Field(default_factory=Publish)
 
     def workspace_dirs(self, base: Path) -> dict[str, Path]:
