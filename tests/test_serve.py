@@ -1105,20 +1105,37 @@ def test_page_has_history_pages(server):
     assert 'id="hist-pager"' in page and "const PAGE_SIZE = 15" in page and "function renderPager" in page
 
 
-def test_project_rules_shown_and_toggled(server):
+def test_rules_source_set_shown_and_previewed(server, tmp_path, monkeypatch):
     app, base = server
-
-    def rules_of():
-        return {r["file"]: r for r in call(base + "/api/rigs")[1]}["review.rig.yaml"]["project_rules"]
-
-    assert rules_of() == {"enabled": False, "files": [], "claude": {"skills": 0, "commands": 0, "agents": 0}}
-    (app.root / "proj" / "CLAUDE.md").write_bytes(b"rule\n")  # no newline translation on Windows
+    home = tmp_path / "home-claude"
+    home.mkdir()
+    (home / "CLAUDE.md").write_bytes(b"my rule\n")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
     path = app.root / "review.rig.yaml"
     path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))  # saved with CRLF, on any OS
-    assert rules_of()["files"] == [{"workspace": "", "file": "CLAUDE.md", "chars": 5}]
-    assert call(base + "/api/project-rules", {"file": "review.rig.yaml", "enabled": True})[0] == 200
-    assert rules_of()["enabled"] and b"\nproject_rules: true\r\n" in path.read_bytes() and b"\r\r" not in path.read_bytes()
-    assert call(base + "/api/project-rules", {"file": "review.rig.yaml", "enabled": False})[0] == 200
-    assert not rules_of()["enabled"] and path.read_bytes().count(b"project_rules:") == 1
-    assert call(base + "/api/project-rules", {"file": "../x.yaml", "enabled": True})[0] == 400
-    assert 'id="rules-on"' in call(base + "/")[1]
+
+    def entry():
+        return {r["file"]: r for r in call(base + "/api/rigs")[1]}["review.rig.yaml"]["rules"]
+
+    assert entry()["from"] == "" and entry()["files"] == []
+    assert call(base + "/api/rules", {"file": "review.rig.yaml", "from": "home"})[0] == 200
+    assert entry()["from"] == "home" and entry()["files"] == [{"file": "~/.claude/CLAUDE.md", "chars": 8}]
+    assert b"\r\nrules:\r\n  from: \"home\"\r\n" in path.read_bytes() and b"\r\r" not in path.read_bytes()
+    assert "my rule" in call(base + "/api/rules?file=review.rig.yaml")[1]["text"]
+    (app.root / "proj" / "CLAUDE.md").write_bytes(b"project rule\n")
+    assert call(base + "/api/rules", {"file": "review.rig.yaml", "from": "project"})[0] == 200
+    assert entry()["files"] == [{"file": "CLAUDE.md", "chars": 13}] and path.read_bytes().count(b"rules:") == 1
+    status, data = call(base + "/api/rules", {"file": "review.rig.yaml", "from": "git", "repo": "../etc"})
+    assert status == 400 and "not a GitHub repository name" in data["error"]
+    assert call(base + "/api/rules", {"file": "review.rig.yaml", "from": ""})[0] == 200
+    assert entry()["from"] == "" and b"rules:" not in path.read_bytes()
+    assert 'id="rules-from"' in call(base + "/")[1]
+
+
+def test_delete_setting_moves_it_aside(server):
+    app, base = server
+    status, data = call(base + "/api/delete-rig", {"file": "review.rig.yaml"})
+    assert status == 200 and data["moved_to"].startswith(".rig/deleted/") and data["moved_to"].endswith("-review.rig.yaml")
+    assert not (app.root / "review.rig.yaml").exists() and (app.root / data["moved_to"]).is_file()
+    assert call(base + "/api/rigs")[1] == []
+    assert call(base + "/api/delete-rig", {"file": "review.rig.yaml"})[0] == 400

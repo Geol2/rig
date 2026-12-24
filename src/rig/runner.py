@@ -421,10 +421,6 @@ async def run_shift(
     values = rig.resolve_inputs(inputs or {})  # raises InputError before anything is created
     shift = new_shift(root)
     shift.workspaces = _workspace_record(dirs)  # before worktrees replace `workspace`
-    if rig.project_rules:
-        from rig import rules
-
-        shift.rules = rules.preamble(dirs)  # from the project folders as they are now
     if on_status:
         on_status(ShiftEvent("started", shift.id, shift.dir))  # before any progress line
     progress = _Progress(shift, rig.name, task, on_event)
@@ -443,11 +439,17 @@ async def run_shift(
         on_event(f"shift {shift.id} · rig '{rig.name}' · {mode}")
         if resume:
             on_event(f"  resuming {resume.shift_id} ({resume.why})")
-        if rig.project_rules:
+        if rig.rules:
             from rig import rules
 
-            files = [f"{f['workspace']}/{f['file']}" if f["workspace"] else f["file"] for f in rules.found(dirs)]
-            on_event(f"  project rules: {', '.join(files)}" if files else "  project rules: none found (CLAUDE.md, AGENTS.md)")
+            source = rig.rules
+            if source.from_ == "git":  # the pinned commit (fetched if this machine doesn't have it yet)
+                rules.fetch(root, source.repo, source.ref, source.commit)
+            folders = rules.folders(source, dirs, root)
+            shift.rules = rules.preamble(folders, rules.describe(source))
+            files = [f["file"] for f in rules.found(folders)]
+            on_event(f"  working rules ({rules.describe(source)}): {', '.join(files)}" if files
+                     else f"  working rules ({rules.describe(source)}): no CLAUDE.md / AGENTS.md found")
         for line in [*rig.hand_warnings(), *cost.price_warnings(rig.models(), meter.limit)]:
             on_event(line)
 

@@ -207,7 +207,7 @@ class App:
                 "stages": stages,
                 "workspaces": folders,
                 "max_cost_usd": rig.max_cost_usd,
-                "project_rules": {"enabled": rig.project_rules, "files": rules.found(dirs), "claude": rules.claude_dir(dirs)},
+                "rules": self._rules_entry(rig, dirs, p.parent),
                 "publish": {"pr": rig.publish.pr, "auto_merge": rig.publish.auto_merge,
                             "can_merge": bool(rig.publish.approver or _approver(rig))},
                 "workspace_ok": all(f["ok"] for f in folders),
@@ -221,6 +221,15 @@ class App:
             })
             out.append(entry)
         return out
+
+    @staticmethod
+    def _rules_entry(rig: Any, dirs: dict[str, Path], root: Path) -> dict[str, Any]:
+        """The rig's rules source and what it holds, for the page (a git source as last fetched)."""
+        src = rig.rules
+        folders = rules.folders(src, dirs, root) if src else {}
+        return {"from": src.from_ if src else "", "repo": src.repo if src else None,
+                "ref": src.ref if src else None, "commit": src.commit if src else None,
+                "files": rules.found(folders), "claude": rules.claude_dir(folders)}
 
     def _rig_path(self, name: str) -> Path:
         """The rig file called `name`, taken from the folder's own listing: a name from a request
@@ -576,26 +585,57 @@ class App:
             raise
         return path.name
 
-    def set_project_rules(self, name: str, enabled: bool) -> None:
-        """Turn `project_rules` on or off in the rig file, keeping the rest of the file as written."""
+    def set_rules(self, name: str, source: str, repo: str = "", ref: str = "") -> dict[str, Any]:
+        """Set where the rig's working rules come from (rig.rules): "" (none), home, project or git.
+        A git source is fetched now and pinned to the commit fetched, so hands later read what was
+        shown here. Writes a `rules:` block (dropping the older `project_rules:` line), keeping the
+        rest of the file as written."""
+        if source not in ("", *rules.SOURCES):
+            raise ValueError(f"unknown rules source {source!r}")
         path = self._rig_path(name)
+        settings: dict[str, str] = {"from": source} if source else {}
+        if source == "git":
+            repo, ref = repo.strip(), ref.strip()
+            rules.check_repo(repo, ref or None)  # RulesError is a ValueError: shown as 400
+            settings.update({"repo": repo, **({"ref": ref} if ref else {}),
+                             "commit": rules.fetch(path.parent, repo, ref or None)})
         text = read_rig_text(path)
         check_yaml_syntax(text)
         eol = "\r\n" if crlf(text.encode("utf-8")) else "\n"
-        line = f"project_rules: {'true' if enabled else 'false'}"
-        current = re.compile(r"^project_rules:[^\n]*?(?=\r?$)", re.M)
-        if current.search(text):
-            new = current.sub(line, text, count=1)
-        else:
-            # After `name:` (or at the top), so it reads with the rig's other top-level settings.
-            m = re.search(r"^name:[^\n]*\n", text, re.M)
-            at = m.end() if m else 0
-            new = text[:at] + line + eol + text[at:]
+        block = ("rules:" + eol + "".join(f"  {k}: {json.dumps(v)}{eol}" for k, v in settings.items())) if settings else ""
+        old = re.compile(r"^(?:rules:[^\n]*\n?(?:[ \t]+[^\n]*\n?)*|project_rules:[^\n]*\n?)", re.M)
+        stripped = old.sub("", text)
+        # After `name:` (or at the top), so it reads with the rig's other top-level settings.
+        m = re.search(r"^name:[^\n]*\n", stripped, re.M)
+        at = m.end() if m else 0
+        new = stripped[:at] + block + stripped[at:]
         from rig.spec import Rig
 
         Rig.model_validate(parse_yaml(new))  # never write a file rig can't load
         # `path` is one of rig_files(), the folder's own listing (see _rig_path), not built from the request.
         path.write_bytes(new.encode("utf-8"))  # NOSONAR
+        return {"ok": True, "commit": settings.get("commit")}
+
+    def rules_text(self, name: str) -> dict[str, Any]:
+        """What hands would get from the rig's rules source, to read before relying on it."""
+        path = self._rig_path(name)
+        rig = load(path)
+        if not rig.rules:
+            return {"text": ""}
+        folders = rules.folders(rig.rules, rig.workspace_dirs(path.parent), path.parent)
+        return {"text": rules.preamble(folders, rules.describe(rig.rules))}
+
+    def delete_rig(self, name: str) -> str:
+        """Take a rig file off the page: moved to .rig/deleted/, not deleted, so it can be put back."""
+        path = self._rig_path(name)
+        if any(r.file == path.name for r in self.running()):
+            raise ValueError("this setting is running; stop it first")
+        trash = self.root / ".rig" / "deleted"
+        trash.mkdir(parents=True, exist_ok=True)
+        dest = trash / f"{time.strftime('%Y%m%d-%H%M%S')}-{path.name}"
+        # `path` is one of rig_files() (see _rig_path); dest is under .rig/deleted with that same name.
+        path.replace(dest)  # NOSONAR
+        return dest.relative_to(self.root).as_posix()
 
     def set_publish(self, name: str, mode: str) -> None:
         """What happens to a code-changing rig's result (PUBLISH_MODES): left on a branch, a PR,
@@ -763,6 +803,8 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                     from rig.claude_code import find_claude
 
                     return self._json(200, {"claude_code": find_claude() is not None})
+                if url.path == "/api/rules":
+                    return self._json(200, app.rules_text(parse_qs(url.query).get("file", [""])[0]))
                 if url.path == "/api/todo":
                     return self._json(200, app.todo(parse_qs(url.query).get("file", [""])[0]))
                 if url.path == "/api/rigs":
@@ -801,9 +843,11 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 if self.path == "/api/rig":
                     return self._json(200, {"file": app.create_rig(body.get("title") or "", body.get("kind") or "",
                                                                    body.get("workspaces") or [])})
-                if self.path == "/api/project-rules":
-                    app.set_project_rules(body["file"], bool(body.get("enabled")))
-                    return self._json(200, {"ok": True})
+                if self.path == "/api/rules":
+                    return self._json(200, app.set_rules(body["file"], body.get("from") or "",
+                                                         body.get("repo") or "", body.get("ref") or ""))
+                if self.path == "/api/delete-rig":
+                    return self._json(200, {"moved_to": app.delete_rig(body["file"])})
                 if self.path == "/api/publish":
                     app.set_publish(body["file"], body.get("mode") or "")
                     return self._json(200, {"ok": True})
@@ -966,7 +1010,9 @@ button.primary,button.secondary{font:inherit;font-size:14px;border-radius:6px;pa
 button.primary{background:var(--accent);color:var(--accent-fg);font-weight:600}
 button.secondary{background:transparent;color:var(--accent)}
 button:disabled{opacity:.5;cursor:not-allowed}
-#others[hidden]{display:none}#rules-toggle[hidden]{display:none}
+#others[hidden]{display:none}#rules-git[hidden],#rules-preview[hidden]{display:none}
+#rules-repo{flex:1;min-width:140px}#rules-ref{width:150px}#rules-text{max-height:260px;white-space:pre-wrap}
+#rig-delete{justify-self:start;font-size:13px}
 .rules-box{display:grid;gap:4px;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .rules-box .field{margin:0}.rules-files{margin:0;padding:0;list-style:none;display:grid;gap:2px}
 .rules-files li::before{content:"✓ ";color:var(--ok)}.rules-files li.none::before{content:""}#todo-box[hidden],#hist-box[hidden],#todo-more[hidden],.view-tab[hidden]{display:none}
@@ -1075,9 +1121,21 @@ button.resume{padding:2px 10px;font-size:13px;white-space:nowrap}
           <span class="small muted" id="publish-status"></span>
         </label>
         <div class="rules-box" id="rules-box">
-          <p class="field">작업 규칙 (.claude)</p>
+          <label class="field" for="rules-from">작업 규칙 (Claude 설정)
+            <select id="rules-from">
+              <option value="">쓰지 않음</option>
+              <option value="home">내 ~/.claude (CLAUDE.md)</option>
+              <option value="project">이 프로젝트 (CLAUDE.md · AGENTS.md)</option>
+              <option value="git">Git 저장소에 올라온 설정</option>
+            </select>
+          </label>
+          <div class="row" id="rules-git" hidden>
+            <input type="text" id="rules-repo" placeholder="owner/repo" spellcheck="false" aria-label="GitHub 저장소">
+            <input type="text" id="rules-ref" placeholder="브랜치 (비우면 기본)" spellcheck="false" aria-label="브랜치">
+            <button class="secondary" id="rules-fetch" type="button">가져오기</button>
+          </div>
           <ul class="rules-files small" id="rules-files"></ul>
-          <label class="small" id="rules-toggle"><input type="checkbox" id="rules-on"> 이 규칙(CLAUDE.md 등)을 모든 hand에게 전달</label>
+          <details id="rules-preview" hidden><summary class="small">hand에게 들어갈 내용 보기</summary><pre class="log" id="rules-text"></pre></details>
           <span class="small muted" id="rules-status"></span>
         </div>
         <p class="field" id="ws-label">작업할 프로젝트 폴더 (workspace)</p>
@@ -1088,6 +1146,7 @@ button.resume{padding:2px 10px;font-size:13px;white-space:nowrap}
         </div>
         <p class="small muted" id="ws-hint"><b>폴더 선택</b>으로 경로를 고른 뒤 저장하세요. 프로젝트가 2개 이상이면 각각 이름을 붙이세요. hand들은 <code>이름/경로</code>로 파일을 봅니다 (예: <code>backend/src/...</code>).</p>
         <p class="small" id="ws-status"></p>
+        <button class="danger" id="rig-delete" type="button">이 설정 지우기</button>
       </div>
     </section>
     <section class="panel" aria-labelledby="run-h">
@@ -1202,7 +1261,7 @@ async function loadRigs() {
       const title = el('b', {}, r.name);
       title.append(el('span', {class: 'tag ' + (r.writes ? 'write' : 'read')}, r.writes ? '코드 수정' : '읽기 전용'));
       if (r.publish && r.publish.pr) title.append(el('span', {class: 'tag write'}, r.publish.auto_merge ? 'PR + 자동 병합' : 'PR'));
-      if (r.project_rules && r.project_rules.enabled) title.append(el('span', {class: 'tag read'}, '작업 규칙'));
+      if (r.rules && r.rules.from) title.append(el('span', {class: 'tag read'}, '작업 규칙'));
       b.append(title, el('span', {class: 'small muted'}, r.file + (r.description ? ' · ' + r.description : '')),
         el('span', {class: 'stages'}, r.stages.map(s => s.join(' | ')).join('  →  ')),
         ...r.workspaces.map(w => el('span', {class: 'small ' + (w.ok ? 'status-ok' : 'status-bad')},
@@ -1436,25 +1495,47 @@ async function pickShow(path) {
 }
 $('pick-ok').addEventListener('click', () => { if (pickTarget && pickAt) pickTarget.value = pickAt; $('picker').close(); });
 $('pick-cancel').addEventListener('click', () => $('picker').close());
-// 작업 규칙: the project's CLAUDE.md / AGENTS.md (and what its .claude holds), and whether hands get them.
+// 작업 규칙: where the rig's working rules come from (none, ~/.claude, the project, a GitHub repo),
+// what that source holds, and what hands get from it.
+const RULES_FROM = {home: '내 ~/.claude', project: '이 프로젝트', git: 'Git 저장소'};
 function renderRules(r) {
-  const pr = r.project_rules || {files: [], claude: {}, enabled: false};
+  const ru = r.rules || {from: '', files: [], claude: {}};
+  $('rules-from').value = ru.from || '';
+  $('rules-git').hidden = ru.from !== 'git';
+  if (ru.from === 'git') { $('rules-repo').value = ru.repo || ''; $('rules-ref').value = ru.ref || ''; }
   const list = $('rules-files'); list.textContent = '';
-  for (const f of pr.files) {
-    const where = (f.workspace ? f.workspace + '/' : '') + f.file;
-    list.append(el('li', {}, el('code', {}, where), ` · ${f.chars.toLocaleString()}자`));
-  }
-  const c = pr.claude || {};
+  for (const f of ru.files) list.append(el('li', {}, el('code', {}, f.file), ` · ${f.chars.toLocaleString()}자`));
+  const c = ru.claude || {};
   const extra = [c.skills && `스킬 ${c.skills}`, c.commands && `명령 ${c.commands}`, c.agents && `에이전트 ${c.agents}`].filter(Boolean);
-  if (extra.length) list.append(el('li', {class: 'none muted'}, `.claude: ${extra.join(' · ')} (화면 표시만, hand는 쓰지 않음)`));
-  if (!pr.files.length) list.append(el('li', {class: 'none muted'}, '이 프로젝트에는 CLAUDE.md · .claude/CLAUDE.md · AGENTS.md가 없습니다.'));
-  $('rules-toggle').hidden = !pr.files.length && !pr.enabled;
-  $('rules-on').checked = !!pr.enabled;
-  $('rules-status').textContent = pr.enabled ? '켜짐: 실행할 때 위 파일 내용이 모든 hand의 지시문 뒤에 붙습니다.' : '';
+  if (extra.length) list.append(el('li', {class: 'none muted'}, `${extra.join(' · ')} (화면 표시만, hand는 쓰지 않음)`));
+  if (ru.from && !ru.files.length) list.append(el('li', {class: 'none muted'}, ru.from === 'git' && !ru.commit
+    ? '아직 가져오지 않았습니다. 저장소를 적고 가져오기를 누르세요.' : 'CLAUDE.md · AGENTS.md를 찾지 못했습니다.'));
+  $('rules-preview').hidden = !ru.files.length; $('rules-preview').open = false;
+  $('rules-status').textContent = !ru.from ? ''
+    : (ru.from === 'git' && ru.commit ? `커밋 ${ru.commit.slice(0, 7)}에 고정 · ` : '')
+      + '실행할 때 위 내용이 모든 hand의 지시문 뒤에 붙습니다.'
+      + (ru.from === 'git' ? ' 다른 사람이 올린 규칙은 hand에게 그대로 지시로 들어가니, 내용을 보고 쓰세요.' : '');
 }
-$('rules-on').addEventListener('change', async () => {
-  try { await api('/api/project-rules', {file: selected, enabled: $('rules-on').checked}); await loadRigs(); }
-  catch (e) { $('rules-status').textContent = e.message; await loadRigs(); }
+async function saveRules(body) {
+  $('rules-status').textContent = body.from === 'git' ? '가져오는 중…' : '';
+  try { await api('/api/rules', {file: selected, ...body}); await loadRigs(); }
+  catch (e) { await loadRigs(); $('rules-status').textContent = e.message; }
+}
+$('rules-from').addEventListener('change', () => {
+  const v = $('rules-from').value;
+  if (v === 'git') { $('rules-git').hidden = false; $('rules-repo').focus(); return; }  // saved by 가져오기
+  saveRules({from: v});
+});
+$('rules-fetch').addEventListener('click', () => saveRules({from: 'git', repo: $('rules-repo').value, ref: $('rules-ref').value}));
+$('rules-preview').addEventListener('toggle', async () => {
+  if (!$('rules-preview').open) return;
+  $('rules-text').textContent = (await api('/api/rules?file=' + encodeURIComponent(selected)).catch(e => ({text: e.message}))).text;
+});
+// 이 설정 지우기: the rig file goes to .rig/deleted/ (it can be moved back).
+$('rig-delete').addEventListener('click', async () => {
+  if (!selected || !confirm(`${selected} 설정을 목록에서 지울까요? 파일은 .rig/deleted/로 옮겨집니다.`)) return;
+  try { const d = await api('/api/delete-rig', {file: selected}); selected = null; await loadRigs(); $('ws-status').textContent = `옮김: ${d.moved_to}`; }
+  catch (e) { $('ws-status').textContent = e.message; $('ws-status').className = 'small status-bad'; }
 });
 $('publish-mode').addEventListener('change', async () => {
   try { await api('/api/publish', {file: selected, mode: $('publish-mode').value}); $('publish-status').textContent = '✓ 저장했습니다.'; await loadRigs(); }
