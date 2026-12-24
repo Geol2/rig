@@ -1112,7 +1112,7 @@ def test_project_rules_shown_and_toggled(server):
         return {r["file"]: r for r in call(base + "/api/rigs")[1]}["review.rig.yaml"]["project_rules"]
 
     assert rules_of() == {"enabled": False, "files": [], "claude": {"skills": 0, "commands": 0, "agents": 0}}
-    (app.root / "proj" / "CLAUDE.md").write_text("rule\n", encoding="utf-8")
+    (app.root / "proj" / "CLAUDE.md").write_bytes(b"rule\n")  # no newline translation on Windows
     path = app.root / "review.rig.yaml"
     path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))  # saved on Windows
     assert rules_of()["files"] == [{"workspace": "", "file": "CLAUDE.md", "chars": 5}]
