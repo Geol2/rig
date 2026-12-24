@@ -62,6 +62,8 @@ class Shift:
     error: str | None = None
     # Id of the stopped shift this one continues (`rig run --resume`).
     resumed_from: str | None = None
+    # The projects' own rules added to every hand's role (rig.rules), when the rig has project_rules.
+    rules: str = ""
     # The rig's project folders, [{"name": "" for a single workspace, "dir": resolved path}]: the
     # original folders, not the worktree copies, so `rig serve` knows which project a shift worked on.
     workspaces: list[dict[str, str]] = field(default_factory=list)
@@ -419,6 +421,10 @@ async def run_shift(
     values = rig.resolve_inputs(inputs or {})  # raises InputError before anything is created
     shift = new_shift(root)
     shift.workspaces = _workspace_record(dirs)  # before worktrees replace `workspace`
+    if rig.project_rules:
+        from rig import rules
+
+        shift.rules = rules.preamble(dirs)  # from the project folders as they are now
     if on_status:
         on_status(ShiftEvent("started", shift.id, shift.dir))  # before any progress line
     progress = _Progress(shift, rig.name, task, on_event)
@@ -437,6 +443,11 @@ async def run_shift(
         on_event(f"shift {shift.id} · rig '{rig.name}' · {mode}")
         if resume:
             on_event(f"  resuming {resume.shift_id} ({resume.why})")
+        if rig.project_rules:
+            from rig import rules
+
+            files = [f"{f['workspace']}/{f['file']}" if f["workspace"] else f["file"] for f in rules.found(dirs)]
+            on_event(f"  project rules: {', '.join(files)}" if files else "  project rules: none found (CLAUDE.md, AGENTS.md)")
         for line in [*rig.hand_warnings(), *cost.price_warnings(rig.models(), meter.limit)]:
             on_event(line)
 
@@ -790,7 +801,7 @@ async def _run_lines(rig, task, worker, shift, record, on_event, tools: ToolFact
     edges = rig.edges
 
     async def run_hand(name: str) -> HandResult:
-        hand = rig.resolve(name, shift.inputs)
+        hand = rig.resolve(name, shift.inputs, shift.rules)
         ups = upstreams(name, edges)
         handoffs = {u: shift.results[u].output for u in ups}
         on_event(f"  ▶ {name}" + (f"  ← {', '.join(handoffs)}" if handoffs else ""))
@@ -857,7 +868,7 @@ async def _run_foreman(rig, task, worker, shift, record, on_event, tools: ToolFa
         counts[name] = counts.get(name, 0) + 1
         key = f"{name}#{counts[name]}"
 
-        hand = rig.resolve(name, shift.inputs)
+        hand = rig.resolve(name, shift.inputs, shift.rules)
         on_event(f"  ↳ {key}  {instructions.strip().splitlines()[0][:70] if instructions.strip() else ''}")
         toolbox = tools(hand.tools, key)
         res = await _guarded_run(worker, hand, key, build_prompt(task, {}, instructions, inputs=shift.inputs),
@@ -883,7 +894,7 @@ async def _run_foreman(rig, task, worker, shift, record, on_event, tools: ToolFa
             f"\n\nBefore you finish, {', '.join(foreman.require)} must run after the last change by any "
             "other hand. If they report problems, send the fix back and have them check again."
         )
-    hand = rig.resolve("foreman", shift.inputs)
+    hand = rig.resolve("foreman", shift.inputs, shift.rules)
     hand = hand.model_copy(update={"role": f"{hand.role.strip()}\n\n<crew>\n{roster}\n</crew>{rules}"})
     delegate_def = {
         "name": "delegate",
